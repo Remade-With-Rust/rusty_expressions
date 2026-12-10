@@ -2342,6 +2342,20 @@ impl<'a> Engine<'a> {
         behind: bool,
         pos: usize,
     ) -> Result<bool, Error> {
+        // A look-behind whose whole body is one case-sensitive ASCII literal
+        // (then its closing jump) holds exactly when those bytes end at
+        // `pos`: one compare instead of a backward walk and a VM run. Only
+        // in self-synchronizing encodings, where an ASCII byte is always a
+        // whole character.
+        if behind && body + 2 == after && !self.opt().contains(Options::IGNORECASE) {
+            let lit: Option<&[u8]> = match self.prog.insts.get(body) {
+                Some(Inst::Literal(_)) => self.prog.literal_bytes.get(body).and_then(|l| l.as_deref()),
+                _ => None,
+            };
+            if let Some(lit) = lit {
+                return Ok(pos >= self.hay_start + lit.len() && &self.hay[pos - lit.len()..pos] == lit);
+            }
+        }
         let cap = if self.writes_caps {
             super::count::tick_cap_clone();
             Some((self.captures.clone(), self.hist.len()))

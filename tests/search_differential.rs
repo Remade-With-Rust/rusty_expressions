@@ -28,7 +28,7 @@ const PATS: &[&str] = &[
     r"\b[a-c]+\b", r"\b(?i)[a-c]+C", r"\b\w+(?<=b)", r"\b[0-9]+x",
     // lookbehind
     r"(?<=ab)c", r"(?<=ab)\w+", r"(?<=x=)\d+", r"(?<!a)b", r"(?<=a|bc)d", r"(?<=\d)x",
-    r"(?<=ab)", r"(?<=a)(?<=ba)c", r"(?<=ab)c|d", r"(?<=AB)c",
+    r"(?<=ab)", r"(?<=a)(?<=ba)c", r"(?<=ab)c|d", r"(?<=AB)c", r"(?i)(?<=ab)c", r"(?<=a(?i)b)c",
     // case-insensitive literals
     r"(?i)abc", r"(?i)ab", r"(?i)a", r"(?i)ab\d", r"(?i)xY+z", r"a(?i)bc", r"(?i)ba",
     r"(?i:ab)c", r"(?i)\x{e9}a", r"(?i)ss", r"(?i)k",
