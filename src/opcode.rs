@@ -246,4 +246,8 @@ pub struct Program {
     /// look-behind. A fact about the program, so computed once here instead
     /// of on every look-behind evaluation.
     pub behind_widths: Vec<(u32, Option<u32>)>,
+    /// Bytes that may follow a match's first byte, when every match opens
+    /// with an ASCII literal of at least two characters (a literal
+    /// alternation such as `fox|dog|cat`). Bit `b` set means `b` may.
+    pub lead_pair: Option<[u64; 4]>,
 }

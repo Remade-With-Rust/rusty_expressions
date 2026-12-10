@@ -52,6 +52,10 @@ pub struct ReqScan {
     pub run_class: Option<u16>,
     /// Match `bytes` (stored lower-case) ignoring ASCII case.
     pub icase: bool,
+    /// Not a literal at all: candidates are positions whose byte the lead
+    /// set admits and whose next byte the second set admits (a literal
+    /// alternation). It rides this slot so programs without it pay nothing.
+    pub pair: Option<(super::opcode::Lead, [u64; 4])>,
 }
 
 impl ReqScan {
@@ -62,6 +66,7 @@ impl ReqScan {
             max_dist: r.max_dist.map(|d| d as isize),
             run_class: r.run_class,
             icase: false,
+            pair: None,
         }
     }
 
@@ -82,6 +87,20 @@ impl ReqScan {
             max_dist: Some(d),
             run_class: None,
             icase: false,
+            pair: None,
+        }
+    }
+
+    /// A first-byte set paired with a second-byte set. `max_dist` is unset so
+    /// nothing mistakes it for a literal at the match start.
+    pub fn pair(lead: super::opcode::Lead, second: [u64; 4]) -> Self {
+        Self {
+            bytes: Vec::new(),
+            min_dist: 0,
+            max_dist: None,
+            run_class: None,
+            icase: false,
+            pair: Some((lead, second)),
         }
     }
 }

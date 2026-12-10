@@ -276,6 +276,16 @@ pub fn search(
         let bol_pos = pos;
         if bol_lit.is_none() {
         if let Some(rl) = req {
+        if let Some((ref l, ref second)) = rl.pair {
+            // A literal alternation: first and second byte together.
+            match scan_lead_pair(hay, pos, scan_end, l, second) {
+                Some(n) => {
+                    super::count::tick_byte_scan((n - pos) as u64);
+                    pos = n;
+                }
+                None => break,
+            }
+        } else {
             // An occurrence may begin before `pos` (a look-behind literal).
             let need_from = pos.saturating_add_signed(rl.min_dist);
             if need_from > lit_end {
@@ -315,6 +325,7 @@ pub fn search(
                     break;
                 }
             }
+        }
         }
         }
         // Skip start positions no match can begin at. When the fused
@@ -916,6 +927,12 @@ pub(crate) fn analyze(
         }
         prog.behind_widths = widths;
     }
+    prog.lead_pair = if enc.self_sync() {
+        let mut set = [0u64; 4];
+        second_bytes(prog, 0, options, &mut set, &mut 64).map(|()| set)
+    } else {
+        None
+    };
     prog.req_scan = match &prog.req_lit {
         Some(r) => Some(super::optimize::ReqScan::from_req(r)),
         None if enc.self_sync() => behind_lit_of(prog, options)
@@ -1011,6 +1028,75 @@ fn width_range(prog: &Program, start: usize, end: usize, fuel: &mut u32) -> Opti
         }
     }
     Some((lo, hi))
+}
+
+/// Install the literal-alternation filter once `lead` is known: it needs the
+/// lead set, and only takes the literal slot when nothing else holds it.
+pub(crate) fn install_lead_pair(prog: &mut Program) {
+    if prog.req_scan.is_none() {
+        if let (Some(l), Some(p)) = (prog.lead, prog.lead_pair) {
+            prog.req_scan = Some(super::optimize::ReqScan::pair(l, p));
+        }
+    }
+}
+
+/// Collect the possible second bytes of a match starting at `pc`, when every
+/// path opens with an ASCII literal of two or more characters; `None` if any
+/// path does not.
+///
+/// Under IGNORECASE both cases are added, and a `k` in first position is
+/// refused: U+212A KELVIN SIGN folds to it and is three bytes long, which
+/// would put the second character at `pos + 3`.
+fn second_bytes(prog: &Program, mut pc: usize, mut cur: Options, set: &mut [u64; 4], fuel: &mut u32) -> Option<()> {
+    loop {
+        if *fuel == 0 {
+            return None;
+        }
+        *fuel -= 1;
+        match prog.insts.get(pc)? {
+            Inst::Nop | Inst::Save(_) | Inst::Keep | Inst::Assert(_) => pc += 1,
+            Inst::PushOptions(set_o, clear) => {
+                cur = cur.union(*set_o).difference(*clear);
+                pc += 1;
+            }
+            Inst::Split(a, b) => {
+                second_bytes(prog, *a as usize, cur, set, fuel)?;
+                return second_bytes(prog, *b as usize, cur, set, fuel);
+            }
+            Inst::Literal(v) if v.len() >= 2 && v[0] <= 0x7F && v[1] <= 0x7F => {
+                let (c0, c1) = (v[0] as u8, v[1] as u8);
+                let mut add = |b: u8| set[(b >> 6) as usize] |= 1u64 << (b & 63);
+                if cur.contains(Options::IGNORECASE) {
+                    if c0.eq_ignore_ascii_case(&b'k') || c1.eq_ignore_ascii_case(&b'k') {
+                        return None;
+                    }
+                    add(c1.to_ascii_lowercase());
+                    add(c1.to_ascii_uppercase());
+                } else {
+                    add(c1);
+                }
+                return Some(());
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Offset of the first `i` with `lead` admitting `hay[i]` and `pair`
+/// admitting `hay[i + 1]`, for `i < stop`.
+#[inline]
+fn scan_lead_pair(hay: &[u8], from: usize, stop: usize, lead: &Lead, pair: &[u64; 4]) -> Option<usize> {
+    let mut i = from;
+    while i < stop {
+        let off = scan_lead(&hay[i..stop], lead)?;
+        let p = i + off;
+        match hay.get(p + 1) {
+            Some(&b) if pair[(b >> 6) as usize] & (1u64 << (b & 63)) != 0 => return Some(p),
+            Some(_) => i = p + 1,
+            None => return None,
+        }
+    }
+    None
 }
 
 /// The literal a leading positive look-behind requires, if its whole body is
