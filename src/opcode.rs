@@ -250,4 +250,8 @@ pub struct Program {
     /// with an ASCII literal of at least two characters (a literal
     /// alternation such as `fox|dog|cat`). Bit `b` set means `b` may.
     pub lead_pair: Option<[u64; 4]>,
+    /// The lead set as at most four ASCII ranges plus, optionally, every
+    /// non-ASCII byte, for the eight-bytes-a-step scan; `None` when the set
+    /// has no such form.
+    pub lead_ranges: Option<super::optimize::LeadRanges>,
 }

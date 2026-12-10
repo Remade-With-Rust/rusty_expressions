@@ -278,7 +278,7 @@ pub fn search(
         if let Some(rl) = req {
         if let Some((ref l, ref second)) = rl.pair {
             // A literal alternation: first and second byte together.
-            match scan_lead_pair(hay, pos, scan_end, l, second) {
+            match scan_lead_pair(hay, pos, scan_end, l, prog.lead_ranges.as_ref(), second) {
                 Some(n) => {
                     super::count::tick_byte_scan((n - pos) as u64);
                     pos = n;
@@ -336,7 +336,7 @@ pub fn search(
                 if pos >= scan_end {
                     break;
                 }
-                match scan_lead(&hay[pos..scan_end], lead) {
+                match scan_lead(&hay[pos..scan_end], lead, prog.lead_ranges.as_ref()) {
                     Some(off) => {
                         super::count::tick_byte_scan(off as u64);
                         pos += off;
@@ -641,10 +641,11 @@ fn search_ascii_literal(
 ///
 /// [`memchr`]: super::optimize::memchr
 #[inline]
-fn scan_lead(hay: &[u8], lead: &Lead) -> Option<usize> {
-    match lead.single {
-        Some(fb) => super::optimize::memchr(fb, hay),
-        None => hay.iter().position(|&b| lead.contains(b)),
+fn scan_lead(hay: &[u8], lead: &Lead, ranges: Option<&super::optimize::LeadRanges>) -> Option<usize> {
+    match (lead.single, ranges) {
+        (Some(fb), _) => super::optimize::memchr(fb, hay),
+        (None, Some(r)) => r.find(hay),
+        (None, None) => hay.iter().position(|&b| lead.contains(b)),
     }
 }
 
@@ -1033,9 +1034,11 @@ fn width_range(prog: &Program, start: usize, end: usize, fuel: &mut u32) -> Opti
     Some((lo, hi))
 }
 
-/// Install the literal-alternation filter once `lead` is known: it needs the
-/// lead set, and only takes the literal slot when nothing else holds it.
-pub(crate) fn install_lead_pair(prog: &mut Program) {
+/// Derive what needs the lead set, once it is known: the literal-alternation
+/// filter (which only takes the literal slot when nothing else holds it) and
+/// the range form of the set.
+pub(crate) fn finish_lead(prog: &mut Program) {
+    prog.lead_ranges = prog.lead.and_then(|l| super::optimize::LeadRanges::of(&l.set));
     if prog.req_scan.is_none() {
         if let (Some(l), Some(p)) = (prog.lead, prog.lead_pair) {
             prog.req_scan = Some(super::optimize::ReqScan::pair(l, p));
@@ -1088,10 +1091,17 @@ fn second_bytes(prog: &Program, mut pc: usize, mut cur: Options, set: &mut [u64;
 /// Offset of the first `i` with `lead` admitting `hay[i]` and `pair`
 /// admitting `hay[i + 1]`, for `i < stop`.
 #[inline]
-fn scan_lead_pair(hay: &[u8], from: usize, stop: usize, lead: &Lead, pair: &[u64; 4]) -> Option<usize> {
+fn scan_lead_pair(
+    hay: &[u8],
+    from: usize,
+    stop: usize,
+    lead: &Lead,
+    ranges: Option<&super::optimize::LeadRanges>,
+    pair: &[u64; 4],
+) -> Option<usize> {
     let mut i = from;
     while i < stop {
-        let off = scan_lead(&hay[i..stop], lead)?;
+        let off = scan_lead(&hay[i..stop], lead, ranges)?;
         let p = i + off;
         match hay.get(p + 1) {
             Some(&b) if pair[(b >> 6) as usize] & (1u64 << (b & 63)) != 0 => return Some(p),

@@ -32,6 +32,7 @@ pub fn compile(parsed: &ParseResult) -> Program {
         req_scan: None,
         behind_widths: Vec::new(),
         lead_pair: None,
+        lead_ranges: None,
     }
 }
 

@@ -429,6 +429,90 @@ pub fn memchr_fold(lower: u8, h: &[u8]) -> Option<usize> {
     chunks.remainder().iter().position(|&b| b | 0x20 == lower).map(|p| i + p)
 }
 
+/// A byte set as up to four ASCII ranges, plus optionally all of
+/// `0x80..=0xFF`, in the constants [`LeadRanges::find`] adds per byte.
+#[derive(Clone, Copy, Debug)]
+pub struct LeadRanges {
+    /// `splat(128 - lo)`: bit 7 of `x7 + this` is set iff `x7 >= lo`.
+    ge_lo: [u64; 4],
+    /// `splat(127 - hi)`: bit 7 of `x7 + this` is set iff `x7 > hi`.
+    gt_hi: [u64; 4],
+    n: usize,
+    high: bool,
+}
+
+impl LeadRanges {
+    /// The range form of `set` (256 bits), if it has one.
+    pub fn of(set: &[u64; 4]) -> Option<Self> {
+        let high = match (set[2], set[3]) {
+            (0, 0) => false,
+            (u64::MAX, u64::MAX) => true,
+            _ => return None,
+        };
+        let has = |b: u32| set[(b >> 6) as usize] & (1u64 << (b & 63)) != 0;
+        let mut r = Self {
+            ge_lo: [0; 4],
+            gt_hi: [0; 4],
+            n: 0,
+            high,
+        };
+        let mut b = 0u32;
+        while b < 0x80 {
+            if !has(b) {
+                b += 1;
+                continue;
+            }
+            let lo = b;
+            while b < 0x80 && has(b) {
+                b += 1;
+            }
+            if r.n == 4 {
+                return None;
+            }
+            r.ge_lo[r.n] = LO.wrapping_mul(u64::from(128 - lo));
+            r.gt_hi[r.n] = LO.wrapping_mul(u64::from(127 - (b - 1)));
+            r.n += 1;
+        }
+        Some(r)
+    }
+
+    /// Offset of the first byte of `h` in the set. Each byte's flag is
+    /// computed without carries between bytes (the largest sum is 255), so
+    /// the lowest flag is exact.
+    #[inline]
+    pub fn find(&self, h: &[u8]) -> Option<usize> {
+        let mut chunks = h.chunks_exact(8);
+        let mut i = 0usize;
+        for c in &mut chunks {
+            let x = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            let x7 = x & !HI;
+            let mut hit = 0u64;
+            for k in 0..self.n {
+                hit |= x7.wrapping_add(self.ge_lo[k]) & !x7.wrapping_add(self.gt_hi[k]);
+            }
+            // Range flags count only for ASCII bytes; non-ASCII ones are in
+            // or out wholesale.
+            let mut z = hit & !x & HI;
+            if self.high {
+                z |= x & HI;
+            }
+            if z != 0 {
+                return Some(i + (z.trailing_zeros() / 8) as usize);
+            }
+            i += 8;
+        }
+        chunks.remainder().iter().position(|&b| self.contains(b)).map(|p| i + p)
+    }
+
+    fn contains(&self, b: u8) -> bool {
+        if b >= 0x80 {
+            return self.high;
+        }
+        let x = u64::from(b);
+        (0..self.n).any(|k| (x + (self.ge_lo[k] & 0xFF)) & 0x80 != 0 && (x + (self.gt_hi[k] & 0xFF)) & 0x80 == 0)
+    }
+}
+
 /// Offset of `needle` in `hay`, or `None`.
 ///
 /// Two-phase: scan for the first byte with [`memchr`], then compare.
@@ -532,6 +616,34 @@ mod tests {
             let h: Vec<u8> = (0..len).map(|_| alpha[(rng(&mut seed) % 7) as usize]).collect();
             for &n in &alpha {
                 assert_eq!(memchr(n, &h), h.iter().position(|&b| b == n), "{n:#x} in {h:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn lead_ranges_match_set() {
+        let mut seed = 0x1234_5678_9abc_def1;
+        // Sets with 1..=4 ASCII ranges (or more, which must be refused),
+        // with and without the non-ASCII half.
+        for _ in 0..3_000 {
+            let mut set = [0u64; 4];
+            for _ in 0..(1 + rng(&mut seed) % 5) {
+                let lo = (rng(&mut seed) % 128) as u32;
+                let hi = (lo + (rng(&mut seed) % 12) as u32).min(127);
+                for b in lo..=hi {
+                    set[(b >> 6) as usize] |= 1 << (b & 63);
+                }
+            }
+            if rng(&mut seed) % 2 == 0 {
+                set[2] = u64::MAX;
+                set[3] = u64::MAX;
+            }
+            let has = |b: u8| set[(b >> 6) as usize] & (1u64 << (b & 63)) != 0;
+            let Some(r) = LeadRanges::of(&set) else { continue };
+            for _ in 0..20 {
+                let len = (rng(&mut seed) % 40) as usize;
+                let h: Vec<u8> = (0..len).map(|_| rng(&mut seed) as u8).collect();
+                assert_eq!(r.find(&h), h.iter().position(|&b| has(b)), "{set:x?} {h:?}");
             }
         }
     }
