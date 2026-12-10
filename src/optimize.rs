@@ -32,6 +32,11 @@ pub struct ReqLit {
     /// must begin at or after the start of the class run ending at the
     /// literal, because a start any earlier would have to match the non-class
     /// byte that breaks the run.
+    ///
+    /// Only set when the run is the very start of every match (nothing of
+    /// non-zero width precedes it on the spine). With a prefix such as the
+    /// opening quote in `` `[a-z]+` ``, the match begins *before* the run, and
+    /// backing off to the run's start would skip the real match start.
     pub run_class: Option<u16>,
 }
 
@@ -207,6 +212,7 @@ pub fn required_literal(prog: &Program, ascii_ok: bool, options: Options) -> Opt
             } => {
                 let (body, after) = (*body as usize, *after as usize);
                 let (rmin, rmax) = (*min, *max);
+                let pre_dist_max_zero = dist.max == Some(0);
                 // Only a single-instruction body has a width we can model.
                 let unit = match prog.insts.get(body) {
                     Some(Inst::Char(_)) | Some(Inst::Class { .. }) => Some(1u32),
@@ -225,8 +231,10 @@ pub fn required_literal(prog: &Program, ascii_ok: bool, options: Options) -> Opt
                     }
                 }
                 // Remember an unbounded class run so the literal after it can
-                // use the backward-extend trick.
-                pending_run = if rmax.is_none() && rmin >= 1 && matches!(prog.insts.get(body), Some(Inst::Class { .. })) {
+                // use the backward-extend trick -- but only when the run starts
+                // every match: `pre_dist` is the width before this repeat, and
+                // any prefix there means the match begins before the run.
+                pending_run = if pre_dist_max_zero && rmax.is_none() && rmin >= 1 && matches!(prog.insts.get(body), Some(Inst::Class { .. })) {
                     Some(body as u16)
                 } else {
                     None
