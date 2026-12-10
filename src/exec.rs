@@ -3074,31 +3074,25 @@ impl<'a> Engine<'a> {
     fn to_region(&self) -> Region {
         super::count::tick_lit_clone();
         let n = self.prog.capture_count;
-        let mut r = Region::with_names(n, self.prog.has_named);
-        if n == 1 {
-            // Whole match only: no per-group loop, no name lookup.
-            let a = self.captures.get(0);
-            let b = self.captures.get(1);
-            r.captures[0] = match (a, b) {
+        let caps = &self.captures;
+        // One exact-size allocation, each slot written once (rather than a
+        // vector of `None`s overwritten slot by slot).
+        let captures: Vec<Option<Range<usize>>> = (0..n)
+            .map(|i| match (caps.get(i * 2), caps.get(i * 2 + 1)) {
                 (Some(a), Some(b)) if a <= b => Some(a..b),
                 _ => None,
-            };
-            r.history = self.build_history();
-            return r;
+            })
+            .collect();
+        let names = if self.prog.has_named {
+            (0..n).map(|i| self.prog.names.get(i).cloned().flatten()).collect()
+        } else {
+            Vec::new()
+        };
+        Region {
+            captures,
+            names,
+            history: self.build_history(),
         }
-        for i in 0..n {
-            let a = self.captures.get(i * 2);
-            let b = self.captures.get(i * 2 + 1);
-            r.captures[i] = match (a, b) {
-                (Some(a), Some(b)) if a <= b => Some(a..b),
-                _ => None,
-            };
-            if self.prog.has_named {
-                r.names[i] = self.prog.names.get(i).cloned().flatten();
-            }
-        }
-        r.history = self.build_history();
-        r
     }
 
     fn build_history(&self) -> Option<CaptureTree> {
