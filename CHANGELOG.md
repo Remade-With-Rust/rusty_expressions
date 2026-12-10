@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.2.6](https://github.com/Remade-With-Rust/rusty_expressions/compare/v0.2.5...v0.2.6) - 2026-12-10
+
+### Fixed
+
+- search skipped matches when a prefix preceded a run-anchored literal
+
+### Other
+
+- README performance section for 0.2.6
+- docs, tools: record the instruction campaign and its fuel harness
+- two-byte filter for a character followed by a class
+- walk a run-anchored literal's class run once per occurrence
+- look up the class bitmap once per run-start walk
+- reset the FIND_LONGEST state only in FIND_LONGEST mode
+- build a match's Region with one exact-size collect
+- capture slots hold pos+1 in a NonZeroUsize
+- SWAR scan for lead sets that are a few byte ranges
+- SWAR scan for the case-insensitive literal filter
+- SWAR memchr for every single-byte scan
+- literal alternations filter on their first two bytes
+- case-insensitive ASCII literals filter start positions
+- a literal look-behind body is one slice compare
+- compute look-behind width ranges once per program
+- a leading look-behind literal filters start positions
+- word-boundary-headed class runs in the search differential
+- report the opening run's end from the VM instead of rescanning
+- skip the rest of a failed attempt's opening class run
+- search vs brute-force find_at differential across prefilter shapes
+- 1,485 active installs
+- 1,484 active installs
+- 1,426 active installs
+
 ## [0.2.5](https://github.com/Remade-With-Rust/rusty_expressions/compare/v0.2.4...v0.2.5) - 2026-11-23
 
 ### Other
