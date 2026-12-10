@@ -219,7 +219,7 @@ pub fn search(
     let req = if whole || !enc.self_sync() {
         None
     } else {
-        prog.req_lit.as_ref()
+        prog.req_scan.as_ref()
     };
     let mut req_q: Option<usize> = None;
     let bol_only = prog.anchored_bol && !whole && enc.self_sync();
@@ -276,7 +276,8 @@ pub fn search(
         let bol_pos = pos;
         if bol_lit.is_none() {
         if let Some(rl) = req {
-            let need_from = pos.saturating_add(rl.min_dist as usize);
+            // An occurrence may begin before `pos` (a look-behind literal).
+            let need_from = pos.saturating_add_signed(rl.min_dist);
             if need_from > lit_end {
                 break;
             }
@@ -297,7 +298,7 @@ pub fn search(
             let floor = match rl.run_class {
                 Some(cpc) => super::optimize::class_run_start(prog, cpc as usize, hay, pos, q),
                 None => match rl.max_dist {
-                    Some(d) => q.saturating_sub(d as usize),
+                    Some(d) => q.saturating_add_signed(-d),
                     None => pos,
                 },
             };
@@ -899,6 +900,56 @@ pub(crate) fn analyze(
     prog.req_lit = super::optimize::required_literal(prog, enc.self_sync(), options);
     prog.anchored_bol = starts_with_bol(prog);
     prog.run_head = run_head_of(prog, options);
+    prog.req_scan = match &prog.req_lit {
+        Some(r) => Some(super::optimize::ReqScan::from_req(r)),
+        None if enc.self_sync() => behind_lit_of(prog, options).map(super::optimize::ReqScan::behind),
+        None => None,
+    };
+}
+
+/// The literal a leading positive look-behind requires, if its whole body is
+/// one case-sensitive ASCII literal and nothing before it consumes input.
+fn behind_lit_of(prog: &Program, options: Options) -> Option<Vec<u8>> {
+    let mut cur = options;
+    let mut stack: Vec<Options> = Vec::new();
+    let mut pc = 0usize;
+    let mut fuel = 64;
+    while fuel > 0 {
+        fuel -= 1;
+        match prog.insts.get(pc)? {
+            Inst::Nop | Inst::Save(_) | Inst::Keep => pc += 1,
+            Inst::PushOptions(set, clear) => {
+                stack.push(cur);
+                cur = cur.union(*set).difference(*clear);
+                pc += 1;
+            }
+            Inst::PopOptions => {
+                cur = stack.pop()?;
+                pc += 1;
+            }
+            Inst::Look {
+                body,
+                after,
+                behind: true,
+                negative: false,
+            } => {
+                let (body, after) = (*body as usize, *after as usize);
+                // Exactly one instruction, then the body's closing jump.
+                if cur.contains(Options::IGNORECASE) || body + 2 != after {
+                    return None;
+                }
+                return match prog.insts.get(body)? {
+                    Inst::Char(c) if *c <= 0x7F => Some(alloc::vec![*c as u8]),
+                    Inst::Literal(v) if !v.is_empty() && v.iter().all(|c| *c <= 0x7F) => {
+                        Some(v.iter().map(|c| *c as u8).collect())
+                    }
+                    _ => None,
+                };
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// The class of a repeat that opens every match, when skipping a failed

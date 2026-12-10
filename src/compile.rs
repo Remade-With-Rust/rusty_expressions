@@ -29,6 +29,7 @@ pub fn compile(parsed: &ParseResult) -> Program {
         req_lit: None,
         anchored_bol: false,
         run_head: None,
+        req_scan: None,
     }
 }
 

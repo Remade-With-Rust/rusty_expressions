@@ -40,6 +40,40 @@ pub struct ReqLit {
     pub run_class: Option<u16>,
 }
 
+/// The search-time form of a required literal: distances are signed, so a
+/// literal that must sit *before* the match start (a leading look-behind) is
+/// one more case of the same filter. Match start `s` and occurrence `q`
+/// satisfy `q - max_dist <= s <= q - min_dist`.
+#[derive(Clone, Debug)]
+pub struct ReqScan {
+    pub bytes: Vec<u8>,
+    pub min_dist: isize,
+    pub max_dist: Option<isize>,
+    pub run_class: Option<u16>,
+}
+
+impl ReqScan {
+    pub fn from_req(r: &ReqLit) -> Self {
+        Self {
+            bytes: r.bytes.clone(),
+            min_dist: r.min_dist as isize,
+            max_dist: r.max_dist.map(|d| d as isize),
+            run_class: r.run_class,
+        }
+    }
+
+    /// Every match starts exactly where `bytes` ends.
+    pub fn behind(bytes: Vec<u8>) -> Self {
+        let d = -(bytes.len() as isize);
+        Self {
+            bytes,
+            min_dist: d,
+            max_dist: Some(d),
+            run_class: None,
+        }
+    }
+}
+
 /// Width contributed by one instruction span, in bytes.
 #[derive(Clone, Copy)]
 struct Dist {

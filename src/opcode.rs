@@ -236,4 +236,9 @@ pub struct Program {
     /// before it consumes input or depends on where the match starts. Paired
     /// with the options its bitmap was built under; see `run_head_skip`.
     pub run_head: Option<(u16, super::syntax::Options)>,
+    /// What the search's literal filter actually scans for: `req_lit`, or
+    /// failing that a leading look-behind literal, which sits at a negative
+    /// distance that the public [`ReqLit`](super::optimize::ReqLit) cannot
+    /// express.
+    pub req_scan: Option<super::optimize::ReqScan>,
 }
