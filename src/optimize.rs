@@ -50,6 +50,8 @@ pub struct ReqScan {
     pub min_dist: isize,
     pub max_dist: Option<isize>,
     pub run_class: Option<u16>,
+    /// Match `bytes` (stored lower-case) ignoring ASCII case.
+    pub icase: bool,
 }
 
 impl ReqScan {
@@ -59,6 +61,15 @@ impl ReqScan {
             min_dist: r.min_dist as isize,
             max_dist: r.max_dist.map(|d| d as isize),
             run_class: r.run_class,
+            icase: false,
+        }
+    }
+
+    /// A literal found by [`required_literal_icase`].
+    pub fn from_icase(r: &ReqLit) -> Self {
+        Self {
+            icase: true,
+            ..Self::from_req(r)
         }
     }
 
@@ -70,6 +81,7 @@ impl ReqScan {
             min_dist: d,
             max_dist: Some(d),
             run_class: None,
+            icase: false,
         }
     }
 }
@@ -128,6 +140,33 @@ fn class_of(prog: &Program, pc: usize) -> Option<&CharClass> {
 /// steps over repetitions rather than into them, so anything it returns is on
 /// every path by construction.
 pub fn required_literal(prog: &Program, ascii_ok: bool, options: Options) -> Option<ReqLit> {
+    walk_required(prog, ascii_ok, options, false)
+}
+
+/// Like [`required_literal`], but for literals matched case-insensitively:
+/// the result's bytes are lower-case and must be found ignoring ASCII case.
+///
+/// That is exact for every ASCII letter but `k`, which U+212A KELVIN SIGN
+/// also folds to (the `only_kelvin_folds_into_ascii` test pins this), so
+/// literals are split around `k` and only the pieces are candidates. Only
+/// bounded distances are used.
+pub fn required_literal_icase(prog: &Program, ascii_ok: bool, options: Options) -> Option<ReqLit> {
+    walk_required(prog, ascii_ok, options, true)
+}
+
+/// Offer each `k`-free piece of a case-insensitive literal, at its distance.
+fn consider_icase(best: &mut Option<ReqLit>, bytes: &[u8], dist: Dist, prog: &Program) {
+    let mut off = 0u32;
+    for piece in bytes.split(|b| b.eq_ignore_ascii_case(&b'k')) {
+        if !piece.is_empty() {
+            let lower: Vec<u8> = piece.iter().map(|b| b.to_ascii_lowercase()).collect();
+            consider(best, &lower, dist.add(off, Some(off)), None, prog);
+        }
+        off += piece.len() as u32 + 1;
+    }
+}
+
+fn walk_required(prog: &Program, ascii_ok: bool, options: Options, icase_mode: bool) -> Option<ReqLit> {
     if !ascii_ok {
         return None;
     }
@@ -188,7 +227,7 @@ pub fn required_literal(prog: &Program, ascii_ok: bool, options: Options) -> Opt
                 // A positive look-ahead asserts its body at exactly this
                 // position, so its literal is required too -- and being
                 // zero-width, it leaves any preceding class run intact.
-                if !*behind && !*negative && !cur.contains(Options::IGNORECASE) {
+                if !icase_mode && !*behind && !*negative && !cur.contains(Options::IGNORECASE) {
                     match prog.insts.get(*body as usize) {
                         Some(Inst::Char(c)) if *c <= 0x7F => {
                             consider(&mut best, &[*c as u8], dist, pending_run, prog);
@@ -207,8 +246,10 @@ pub fn required_literal(prog: &Program, ascii_ok: bool, options: Options) -> Opt
                     break;
                 }
                 let bytes = alloc::vec![*c as u8];
-                if !cur.contains(Options::IGNORECASE) {
-                    consider(&mut best, &bytes, dist, pending_run, prog);
+                match (icase_mode, cur.contains(Options::IGNORECASE)) {
+                    (false, false) => consider(&mut best, &bytes, dist, pending_run, prog),
+                    (true, true) => consider_icase(&mut best, &bytes, dist, prog),
+                    _ => {}
                 }
                 dist = dist.add(1, Some(1));
                 pending_run = None;
@@ -220,8 +261,10 @@ pub fn required_literal(prog: &Program, ascii_ok: bool, options: Options) -> Opt
                 }
                 let bytes: Vec<u8> = v.iter().map(|c| *c as u8).collect();
                 let n = bytes.len() as u32;
-                if !cur.contains(Options::IGNORECASE) {
-                    consider(&mut best, &bytes, dist, pending_run, prog);
+                match (icase_mode, cur.contains(Options::IGNORECASE)) {
+                    (false, false) => consider(&mut best, &bytes, dist, pending_run, prog),
+                    (true, true) => consider_icase(&mut best, &bytes, dist, prog),
+                    _ => {}
                 }
                 dist = dist.add(n, Some(n));
                 pending_run = None;
@@ -344,6 +387,36 @@ pub fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
             }
             None => return None,
         }
+    }
+    None
+}
+
+/// Offset of `needle` (lower-case) in `hay`, ignoring ASCII case.
+///
+/// Kept out of line: inlined into the search loop it cost case-sensitive
+/// patterns 335,247 wasm instructions on the markdown workload.
+#[inline(never)]
+pub fn find_bytes_icase(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return None;
+    }
+    let first = needle[0];
+    let alpha = first.is_ascii_lowercase();
+    let last = hay.len() - needle.len();
+    let mut i = 0usize;
+    while i <= last {
+        let off = if alpha {
+            // Setting bit 5 maps only `A..=Z` onto `a..=z` among bytes that
+            // could equal a lower-case letter.
+            hay[i..=last].iter().position(|&b| b | 0x20 == first)
+        } else {
+            hay[i..=last].iter().position(|&b| b == first)
+        }?;
+        let p = i + off;
+        if hay[p..p + needle.len()].eq_ignore_ascii_case(needle) {
+            return Some(p);
+        }
+        i = p + 1;
     }
     None
 }

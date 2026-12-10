@@ -31,7 +31,7 @@ const PATS: &[&str] = &[
     r"(?<=ab)", r"(?<=a)(?<=ba)c", r"(?<=ab)c|d", r"(?<=AB)c", r"(?i)(?<=ab)c", r"(?<=a(?i)b)c",
     // case-insensitive literals
     r"(?i)abc", r"(?i)ab", r"(?i)a", r"(?i)ab\d", r"(?i)xY+z", r"a(?i)bc", r"(?i)ba",
-    r"(?i:ab)c", r"(?i)\x{e9}a", r"(?i)ss", r"(?i)k",
+    r"(?i:ab)c", r"(?i)\x{e9}a", r"(?i)ss", r"(?i)k", r"(?i)akb", r"(?i)xk", r"(?i)kab", r"(?i)ab@c", r"(?i)@ab",
     // literal alternations
     r"ab|cd", r"fox|dog|cat", r"a|b|c", r"ab|a", r"abc|abd|b", r"(?:ab|cd)e", r"ab|cd|",
     r"x|yz|zzz|w", r"(ab|cd)+", r"\bab|cd\b", r"(?m)^ab|cd", r"ab|\d+",
@@ -87,4 +87,23 @@ fn search_agrees_with_brute_force() {
         }
     }
     assert!(checked > 10_000, "checked {checked}");
+}
+
+/// The ASCII case-insensitive shortcuts (literal filter, literal compare)
+/// assume the only non-ASCII character whose single-character lowercase is
+/// ASCII is U+212A KELVIN SIGN (-> `k`), mirroring the engine's `fold_cp`.
+/// A Unicode table update that breaks this must break this test first.
+#[test]
+fn only_kelvin_folds_into_ascii() {
+    let mut found = Vec::new();
+    for cp in 0x80..=0x10FFFFu32 {
+        let Some(c) = char::from_u32(cp) else { continue };
+        let mut it = c.to_lowercase();
+        if let (Some(one), None) = (it.next(), it.next()) {
+            if (one as u32) < 0x80 {
+                found.push((cp, one));
+            }
+        }
+    }
+    assert_eq!(found, vec![(0x212A, 'k')]);
 }

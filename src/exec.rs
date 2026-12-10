@@ -227,7 +227,7 @@ pub fn search(
     // the candidate set is "line start followed by that literal", which one
     // fused loop settles without also running the generic literal scan.
     let bol_lit: Option<&[u8]> = if bol_only {
-        req.filter(|r| r.min_dist == 0 && r.max_dist == Some(0))
+        req.filter(|r| r.min_dist == 0 && r.max_dist == Some(0) && !r.icase)
             .map(|r| r.bytes.as_slice())
     } else {
         None
@@ -283,8 +283,13 @@ pub fn search(
             }
             if req_q.map(|q| q < need_from).unwrap_or(true) {
                 super::count::tick_req_scan();
-                req_q = super::optimize::find_bytes(&hay[need_from..lit_end], &rl.bytes)
-                    .map(|off| need_from + off);
+                let tail = &hay[need_from..lit_end];
+                let found = if rl.icase {
+                    super::optimize::find_bytes_icase(tail, &rl.bytes)
+                } else {
+                    super::optimize::find_bytes(tail, &rl.bytes)
+                };
+                req_q = found.map(|off| need_from + off);
                 if req_q.is_none() {
                     // The literal does not occur again, so nothing can match.
                     break;
@@ -913,7 +918,12 @@ pub(crate) fn analyze(
     }
     prog.req_scan = match &prog.req_lit {
         Some(r) => Some(super::optimize::ReqScan::from_req(r)),
-        None if enc.self_sync() => behind_lit_of(prog, options).map(super::optimize::ReqScan::behind),
+        None if enc.self_sync() => behind_lit_of(prog, options)
+            .map(super::optimize::ReqScan::behind)
+            .or_else(|| {
+                super::optimize::required_literal_icase(prog, true, options)
+                    .map(|r| super::optimize::ReqScan::from_icase(&r))
+            }),
         None => None,
     };
 }
