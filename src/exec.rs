@@ -188,6 +188,10 @@ pub fn search(
     let mut best: Option<Region> = None;
     let whole = options.contains(Options::MATCH_WHOLE_STRING);
     let lead = prog.lead;
+    let run_head = match prog.run_head {
+        Some((cpc, built)) if built == options && !whole && enc.self_sync() => Some(cpc as usize),
+        _ => None,
+    };
     let mut eng = Engine::new(prog, hay, enc, options, param, user_props, start);
     eng.bol_guaranteed = prog.anchored_bol
         && !options.contains(Options::NOTBOL)
@@ -381,6 +385,13 @@ pub fn search(
                 }
                 if pos == end {
                     break;
+                }
+                if let Some(cpc) = run_head {
+                    if let Some(n) = run_head_skip(prog, cpc, hay, pos) {
+                        super::count::tick_req_skip((n - pos) as u64);
+                        pos = n;
+                        continue;
+                    }
                 }
                 let n = if single_byte { pos + 1 } else { next_pos(enc, hay, pos) };
                 if n <= pos {
@@ -886,6 +897,66 @@ pub(crate) fn analyze(
 
     prog.req_lit = super::optimize::required_literal(prog, enc.self_sync(), options);
     prog.anchored_bol = starts_with_bol(prog);
+    prog.run_head = run_head_of(prog, options);
+}
+
+/// The class of a repeat that opens every match, when skipping a failed
+/// attempt's class run is sound.
+///
+/// If an attempt at `p` fails and `hay[p..r]` is all in the class, no start in
+/// `p+1..=r` can match either: from `p` the repeat can absorb those bytes and
+/// reach every state a later start could. That needs the match's existence to
+/// depend only on where the repeat ends, so programs that read captures back
+/// (backrefs, calls, conditionals), observe attempts (callouts and verbs), or
+/// use the absent operator are refused.
+fn run_head_of(prog: &Program, options: Options) -> Option<(u16, Options)> {
+    if prog.insts.iter().any(|i| {
+        matches!(
+            i,
+            Inst::Backref(_) | Inst::Call(_) | Inst::Absent { .. } | Inst::Cond { .. } | Inst::Callout { .. }
+        )
+    }) {
+        return None;
+    }
+    let mut pc = 0usize;
+    let mut fuel = 64;
+    while fuel > 0 {
+        fuel -= 1;
+        match prog.insts.get(pc)? {
+            Inst::Nop | Inst::Save(_) | Inst::Keep | Inst::PushOptions(_, _) | Inst::PopOptions => pc += 1,
+            Inst::Repeat { body, max: None, .. } => {
+                let body = *body as usize;
+                return match prog.insts.get(body) {
+                    Some(Inst::Class { .. }) if prog.class_plans.get(body).copied().flatten().is_some() => {
+                        Some((body as u16, options))
+                    }
+                    _ => None,
+                };
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Where to resume after a failed attempt at `pos`, given the opening class
+/// run (see [`run_head_of`]); `None` when the byte at `pos` is outside it.
+///
+/// Only ASCII bytes are trusted: the bitmap is exact there and silent above,
+/// so the run stops at the first non-ASCII byte.
+#[inline]
+fn run_head_skip(prog: &Program, class_pc: usize, hay: &[u8], pos: usize) -> Option<usize> {
+    let plan = prog.class_plans.get(class_pc).copied().flatten()?;
+    let mut r = pos;
+    while r < hay.len() && hay[r] < 0x80 && plan.hit(u32::from(hay[r])) {
+        r += 1;
+    }
+    if r == pos {
+        return None;
+    }
+    // `hay[pos..r]` is in the class, so `r` itself is dead too; step past it
+    // when it is a whole ASCII character.
+    Some(if r < hay.len() && hay[r] < 0x80 { r + 1 } else { r })
 }
 
 /// Does every match have to start at a line beginning?

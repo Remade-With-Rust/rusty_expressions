@@ -232,4 +232,8 @@ pub struct Program {
     /// one scan enumerates -- far rarer than the first byte of the literal
     /// that follows.
     pub anchored_bol: bool,
+    /// Every match opens with a repeat of this `Class` (pc), and nothing
+    /// before it consumes input or depends on where the match starts. Paired
+    /// with the options its bitmap was built under; see `run_head_skip`.
+    pub run_head: Option<(u16, super::syntax::Options)>,
 }
