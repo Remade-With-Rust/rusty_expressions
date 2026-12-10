@@ -23,6 +23,9 @@ const PATS: &[&str] = &[
     r"[a-z]+", r"\w+", r"[0-9]+x", r"[^=]+=", r"[a-z]+[0-9]", r"[a-z]{2,}b", r"[a-z]+(?=b)",
     r"[a-z]+\b", r"[a-z]+$", r"(?m)[a-z]+$", r"[a-z]*b", r"[a-z]+?b", r"(?>[a-z]+)b",
     r"[a-z]++b", r"(\w+) \1", r"([a-z]+)\1", r"[ab]+ba", r"[a-c]+c", r"(?i)[a-c]+C",
+    // word-boundary heads (eligible and refused)
+    r"\b[a-z]+ing", r"\b\d+\b", r"\b(\w+) \1", r"\b\w+=", r"\b[a-z]*x", r"\b[a-z.]+x",
+    r"\b[a-c]+\b", r"\b(?i)[a-c]+C", r"\b\w+(?<=b)", r"\b[0-9]+x",
     // lookbehind
     r"(?<=ab)c", r"(?<=ab)\w+", r"(?<=x=)\d+", r"(?<!a)b", r"(?<=a|bc)d", r"(?<=\d)x",
     r"(?<=ab)", r"(?<=a)(?<=ba)c", r"(?<=ab)c|d", r"(?<=AB)c",
