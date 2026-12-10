@@ -380,10 +380,37 @@ fn consider(
     }
 }
 
+const LO: u64 = 0x0101_0101_0101_0101;
+const HI: u64 = 0x8080_8080_8080_8080;
+
+/// Offset of the first `n` in `h`.
+///
+/// Eight bytes per step in a `u64` (SWAR), in safe code, so wasm32 and every
+/// native target get it. `iter().position` is NOT vectorized by LLVM: an
+/// early-exit loop compiles to one compare-and-branch per byte (checked on
+/// rustc 1.100, x86-64 and wasm32).
+///
+/// The zero-byte test `(v - LO) & !v & HI` can flag false positives only
+/// *above* a true zero (borrow propagation), so its lowest flag is exact.
+#[inline]
+pub fn memchr(n: u8, h: &[u8]) -> Option<usize> {
+    let splat = LO.wrapping_mul(u64::from(n));
+    let mut chunks = h.chunks_exact(8);
+    let mut i = 0usize;
+    for c in &mut chunks {
+        let v = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) ^ splat;
+        let z = v.wrapping_sub(LO) & !v & HI;
+        if z != 0 {
+            return Some(i + (z.trailing_zeros() / 8) as usize);
+        }
+        i += 8;
+    }
+    chunks.remainder().iter().position(|&b| b == n).map(|p| i + p)
+}
+
 /// Offset of `needle` in `hay`, or `None`.
 ///
-/// Two-phase: scan for the first byte, then compare. That keeps the inner loop
-/// a plain byte-equality search, which LLVM turns into a vector scan.
+/// Two-phase: scan for the first byte with [`memchr`], then compare.
 #[inline]
 pub fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > hay.len() {
@@ -391,12 +418,12 @@ pub fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     }
     let first = needle[0];
     if needle.len() == 1 {
-        return hay.iter().position(|&b| b == first);
+        return memchr(first, hay);
     }
     let last = hay.len() - needle.len();
     let mut i = 0usize;
     while i <= last {
-        match hay[i..=last].iter().position(|&b| b == first) {
+        match memchr(first, &hay[i..=last]) {
             Some(off) => {
                 let p = i + off;
                 if &hay[p..p + needle.len()] == needle {
@@ -429,7 +456,7 @@ pub fn find_bytes_icase(hay: &[u8], needle: &[u8]) -> Option<usize> {
             // could equal a lower-case letter.
             hay[i..=last].iter().position(|&b| b | 0x20 == first)
         } else {
-            hay[i..=last].iter().position(|&b| b == first)
+            memchr(first, &hay[i..=last])
         }?;
         let p = i + off;
         if hay[p..p + needle.len()].eq_ignore_ascii_case(needle) {
@@ -460,4 +487,31 @@ pub fn class_run_start(
         s -= 1;
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rng(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    #[test]
+    fn memchr_matches_scalar() {
+        let mut seed = 0x2545_f491_4f6c_dd1d;
+        for _ in 0..20_000 {
+            let len = (rng(&mut seed) % 40) as usize;
+            // Small alphabets so hits, misses and repeats all occur, plus
+            // 0x00/0x80/0xFF edges for the borrow logic.
+            let alpha = [b'a', b'b', 0x00, 0x80, 0xFF, 0x7F, 0x01];
+            let h: Vec<u8> = (0..len).map(|_| alpha[(rng(&mut seed) % 7) as usize]).collect();
+            for &n in &alpha {
+                assert_eq!(memchr(n, &h), h.iter().position(|&b| b == n), "{n:#x} in {h:?}");
+            }
+        }
+    }
 }

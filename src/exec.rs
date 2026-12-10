@@ -254,7 +254,7 @@ pub fn search(
                         None => break,
                     }
                 }
-                match hay[pos..scan_end].iter().position(|&b| b == b'\n') {
+                match super::optimize::memchr(b'\n', &hay[pos..scan_end]) {
                     Some(off) => {
                         super::count::tick_byte_scan(off as u64 + 1);
                         let n = pos + off + 1;
@@ -597,7 +597,7 @@ fn search_ascii_literal(
     let mut p = start;
     let limit = end.min(hay.len());
     while p + lit.len() <= limit {
-        match hay[p..limit].iter().position(|&b| b == first) {
+        match super::optimize::memchr(first, &hay[p..limit]) {
             Some(off) => {
                 super::count::tick_byte_scan(off as u64 + 1);
                 p += off;
@@ -635,12 +635,15 @@ fn search_ascii_literal(
 
 /// Offset of the first byte in `hay` that `lead` admits.
 ///
-/// Split so the single-byte case keeps the equality-compare loop LLVM already
-/// turns into a vector scan; the general case tests the 256-bit set.
+/// Split so the single-byte case takes the eight-bytes-a-step [`memchr`]
+/// (LLVM does not vectorize `iter().position`); the general case tests the
+/// 256-bit set.
+///
+/// [`memchr`]: super::optimize::memchr
 #[inline]
 fn scan_lead(hay: &[u8], lead: &Lead) -> Option<usize> {
     match lead.single {
-        Some(fb) => hay.iter().position(|&b| b == fb),
+        Some(fb) => super::optimize::memchr(fb, hay),
         None => hay.iter().position(|&b| lead.contains(b)),
     }
 }
