@@ -408,6 +408,27 @@ pub fn memchr(n: u8, h: &[u8]) -> Option<usize> {
     chunks.remainder().iter().position(|&b| b == n).map(|p| i + p)
 }
 
+/// Offset of the first byte `b` in `h` with `b | 0x20 == lower`, for an
+/// ASCII lower-case letter `lower`: that is, `lower` or its upper case.
+/// [`memchr`] with every byte's bit 5 set first.
+#[inline]
+pub fn memchr_fold(lower: u8, h: &[u8]) -> Option<usize> {
+    debug_assert!(lower.is_ascii_lowercase());
+    let splat = LO.wrapping_mul(u64::from(lower));
+    let bit5 = LO.wrapping_mul(0x20);
+    let mut chunks = h.chunks_exact(8);
+    let mut i = 0usize;
+    for c in &mut chunks {
+        let v = (u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) | bit5) ^ splat;
+        let z = v.wrapping_sub(LO) & !v & HI;
+        if z != 0 {
+            return Some(i + (z.trailing_zeros() / 8) as usize);
+        }
+        i += 8;
+    }
+    chunks.remainder().iter().position(|&b| b | 0x20 == lower).map(|p| i + p)
+}
+
 /// Offset of `needle` in `hay`, or `None`.
 ///
 /// Two-phase: scan for the first byte with [`memchr`], then compare.
@@ -454,7 +475,7 @@ pub fn find_bytes_icase(hay: &[u8], needle: &[u8]) -> Option<usize> {
         let off = if alpha {
             // Setting bit 5 maps only `A..=Z` onto `a..=z` among bytes that
             // could equal a lower-case letter.
-            hay[i..=last].iter().position(|&b| b | 0x20 == first)
+            memchr_fold(first, &hay[i..=last])
         } else {
             memchr(first, &hay[i..=last])
         }?;
@@ -511,6 +532,20 @@ mod tests {
             let h: Vec<u8> = (0..len).map(|_| alpha[(rng(&mut seed) % 7) as usize]).collect();
             for &n in &alpha {
                 assert_eq!(memchr(n, &h), h.iter().position(|&b| b == n), "{n:#x} in {h:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn memchr_fold_matches_scalar() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..20_000 {
+            let len = (rng(&mut seed) % 40) as usize;
+            // Includes bytes that differ from a letter only in bit 5 or 7.
+            let alpha = [b'a', b'A', b'q', b'Q', b'@', b'`', 0xC1, 0xE1, 0x00, 0xFF];
+            let h: Vec<u8> = (0..len).map(|_| alpha[(rng(&mut seed) % 10) as usize]).collect();
+            for &n in b"aqz" {
+                assert_eq!(memchr_fold(n, &h), h.iter().position(|&b| b | 0x20 == n), "{n:#x} in {h:?}");
             }
         }
     }
