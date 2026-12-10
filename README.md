@@ -94,6 +94,56 @@ a single one.**
 Throughput peaks at **1.2 GB/s** (email extraction) and **2.2 GB/s** (a class
 that cannot match). **Compile is ~2x faster too** (`0.50`).
 
+The timings above were taken on 0.2.5. They were not re-taken for 0.2.6:
+on the machine available the null arm's spread was 55 %, far outside the 1 %
+this table is held to, and a timing inside that noise would be a guess.
+0.2.6 is measured instead with an instrument that has no noise at all.
+
+### Instruction counts — 0.2.6 executes 38 % fewer instructions
+
+[`tools/ir-fuel`](https://github.com/Remade-With-Rust/rusty_expressions/blob/main/tools/ir-fuel/measure.sh) runs the same patterns compiled to
+**wasm32** under wasmtime with fuel metering, which counts every executed wasm
+instruction. Re-runs and rebuilds agree **to the instruction**, so even a
+0.1 % change is a result rather than noise. Match checksums, call counts and
+match counts are printed with every run and are identical before and after:
+the work is the same and only the instructions spent on it changed. This
+counts instructions, not time: it says nothing about caches or branch
+prediction, and no speed-up is claimed from it.
+
+| workload | 0.2.5 | 0.2.6 | change |
+|---|---:|---:|---:|
+| **A**: prose + logs (16 KB each), find-all over the 19 patterns below | 70 312 394 | 43 478 684 | **−38.2 %** |
+| **B**: 600 short markdown/code lines × 11 highlighter patterns | 25 379 539 | 17 113 214 | **−32.6 %** |
+
+| pattern (workload A) | 0.2.5 | 0.2.6 | ratio |
+|---|---:|---:|---:|
+| `(?<=status=)\d+` | 7 950 440 | 778 826 | **0.10** |
+| `(?i)THE QUICK` | 1 726 036 | 418 514 | **0.24** |
+| `(?i)[a-z]+ing` | 15 258 951 | 3 963 380 | **0.26** |
+| `fox` (find-all) | 303 095 | 116 716 | **0.39** |
+| `fox\|dog\|cat` | 1 668 302 | 776 494 | **0.47** |
+| `INFO\|WARN\|ERROR\|DEBUG` | 774 815 | 497 006 | **0.64** |
+| `https?://[\w./?=&-]+` | 672 533 | 444 979 | **0.66** |
+| `(\w+)=(\w+)` | 3 717 498 | 2 544 225 | **0.68** |
+| `(?m)^2026` | 613 971 | 435 703 | **0.71** |
+| `(?<k>\w+)=(?<v>\w+)` | 4 148 564 | 2 956 193 | **0.71** |
+| `\d++ms` possessive | 1 056 074 | 787 364 | **0.75** |
+| `\d+(?= ms)` look-ahead | 864 197 | 661 298 | **0.77** |
+| `[\w.]+@[\w.]+\.\w+` | 873 985 | 689 296 | **0.79** |
+| `[0-9]+` | 1 819 341 | 1 502 832 | **0.83** |
+| `\d+\.\d+\.\d+\.\d+` | 1 825 876 | 1 518 152 | **0.83** |
+| `(\d{4})-(\d{2})-(\d{2})` | 1 568 210 | 1 357 564 | **0.87** |
+| `(?>\w+)=` atomic | 2 244 340 | 1 974 153 | **0.88** |
+| `(\w+) \1` backref | 15 066 993 | 13 787 765 | **0.92** |
+| `\w+` | 7 653 995 | 7 741 840 | 1.01 |
+
+`\w+` is the one case that got slightly worse: every attempt there succeeds,
+so it pays for the new checks and benefits from none of the skips. Across
+workload B the largest drops are `\b(?:let|fn|use|mut)\b` (0.43) and
+`(?i)todo|fixme` (0.40). The full campaign — sixteen changes, each measured on
+its own, and the ideas that were measured and rejected — is recorded in
+[`docs/design.md`](https://github.com/Remade-With-Rust/rusty_expressions/blob/main/docs/design.md) (Phase 6).
+
 ### How
 
 Nothing here changes a match — every optimization is a skip or a
@@ -105,9 +155,22 @@ differential suite stays clean through all of them.
   alternation), not just the leading instruction.
 - **Required-literal filter** — a byte sequence *every* match must contain,
   with its distance range. When it follows an unbounded class run that cannot
-  match its first byte, the match must begin at or after the start of that run
-  — so we find the literal and work backwards. `[\w.]+@[\w.]+\.\w+` went from
-  **48 201 start positions to 242**.
+  match its first byte, and that run opens every match, the match must begin
+  at or after the start of that run — so we find the literal and work
+  backwards. `[\w.]+@[\w.]+\.\w+` went from **48 201 start positions to 242**.
+  (Before 0.2.6 the "opens every match" condition was missing, and a pattern
+  such as `` `[a-z]+` `` could miss a match.)
+- **Class-run skip** — when a pattern opens with an unbounded class repeat
+  and an attempt fails, no start inside that run can match either, so the
+  search resumes past it. `(?i)[a-z]+ing` went from 41 453 attempts to 9 400.
+- **Look-behind literal** — `(?<=status=)\d+` finds `status=` and starts
+  right after it, instead of testing the look-behind at every position.
+- **Case-insensitive literal filter** — exact for every ASCII letter except
+  `k` (KELVIN SIGN folds to it), so literals are split around `k`.
+- **Two-byte filter** — literal alternations (`fox|dog|cat`) and a character
+  followed by a class (`\*[^*\n]+\*`) also check the second byte.
+- **Eight bytes per step** — every byte scan runs on `u64` words in safe code
+  (SWAR), so wasm32 benefits too: LLVM does not vectorize these loops itself.
 - **Line-start filter** — `^`-anchored patterns only consider positions after
   a newline, fused with the literal check.
 - **One engine per search**, not per start position, with inline capture
