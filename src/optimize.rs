@@ -583,10 +583,18 @@ pub fn class_run_start(
     if class_of(prog, class_pc).is_none() {
         return floor;
     }
+    // Look the bitmap up once, not per byte. Without one every byte is
+    // admitted (as `class_admits_byte` does), so the run reaches `floor`.
+    let plan = match prog.class_plans.get(class_pc).copied().flatten() {
+        Some(p) => p,
+        None => return floor,
+    };
     let mut s = at;
     while s > floor {
         let b = hay[s - 1];
-        if !class_admits_byte(prog, class_pc, b) {
+        // Non-ASCII bytes are conservatively members, as in
+        // `class_admits_byte`.
+        if b < 0x80 && !plan.hit(u32::from(b)) {
             break;
         }
         s -= 1;
