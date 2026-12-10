@@ -900,11 +900,107 @@ pub(crate) fn analyze(
     prog.req_lit = super::optimize::required_literal(prog, enc.self_sync(), options);
     prog.anchored_bol = starts_with_bol(prog);
     prog.run_head = run_head_of(prog, options);
+    if prog.insts.iter().any(|i| matches!(i, Inst::Look { behind: true, .. })) {
+        let mut widths = alloc::vec![(0u32, None); n];
+        for pc in 0..n {
+            if let Inst::Look { body, after, behind: true, .. } = prog.insts[pc] {
+                let mut fuel = 512u32;
+                widths[body as usize] =
+                    width_range(prog, body as usize, after as usize, &mut fuel).unwrap_or((0, None));
+            }
+        }
+        prog.behind_widths = widths;
+    }
     prog.req_scan = match &prog.req_lit {
         Some(r) => Some(super::optimize::ReqScan::from_req(r)),
         None if enc.self_sync() => behind_lit_of(prog, options).map(super::optimize::ReqScan::behind),
         None => None,
     };
+}
+
+/// Width range (min chars, max chars or `None` if unbounded) of the
+/// instructions `start..end`, or `None` when it cannot be modelled.
+fn width_range(prog: &Program, start: usize, end: usize, fuel: &mut u32) -> Option<(u32, Option<u32>)> {
+    let mut lo = 0u32;
+    let mut hi = Some(0u32);
+    let mut pc = start;
+    while pc < end {
+        if *fuel == 0 {
+            return None;
+        }
+        *fuel -= 1;
+        match prog.insts.get(pc)? {
+            Inst::Nop
+            | Inst::Save(_)
+            | Inst::Keep
+            | Inst::Assert(_)
+            | Inst::PushOptions(_, _)
+            | Inst::PopOptions
+            | Inst::Callout { .. } => pc += 1,
+            Inst::Char(_)
+            | Inst::Class { .. }
+            | Inst::Any { .. }
+            | Inst::SuperAny
+            | Inst::GeneralNewline
+            | Inst::TextSegment => {
+                lo += 1;
+                hi = hi.map(|h| h + 1);
+                pc += 1;
+            }
+            Inst::Literal(v) => {
+                let n = v.len() as u32;
+                lo += n;
+                hi = hi.map(|h| h + n);
+                pc += 1;
+            }
+            Inst::Look { after, .. } => pc = *after as usize,
+            Inst::Jump(j) => {
+                let j = *j as usize;
+                // Only follow a forward jump; a backward one is a loop we
+                // are not going to reason about.
+                if j <= pc {
+                    return None;
+                }
+                pc = j;
+            }
+            Inst::Split(a, b) => {
+                let (a, b) = (*a as usize, *b as usize);
+                let wa = width_range(prog, a, end, fuel)?;
+                let wb = width_range(prog, b, end, fuel)?;
+                let alt_hi = match (wa.1, wb.1) {
+                    (Some(x), Some(y)) => Some(x.max(y)),
+                    _ => None,
+                };
+                lo += wa.0.min(wb.0);
+                hi = match (hi, alt_hi) {
+                    (Some(h), Some(x)) => Some(h + x),
+                    _ => None,
+                };
+                return Some((lo, hi));
+            }
+            Inst::Repeat {
+                body,
+                after,
+                min,
+                max,
+                ..
+            } => {
+                let (body, after) = (*body as usize, *after as usize);
+                let (min, max) = (*min, *max);
+                let w = width_range(prog, body, after, fuel)?;
+                lo += w.0.saturating_mul(min);
+                hi = match (hi, w.1, max) {
+                    (Some(h), Some(wh), Some(m)) => Some(h + wh.saturating_mul(m)),
+                    _ => None,
+                };
+                pc = after;
+            }
+            // Backrefs, calls, conditionals, absent and atomic spans are
+            // not worth modelling here.
+            _ => return None,
+        }
+    }
+    Some((lo, hi))
 }
 
 /// The literal a leading positive look-behind requires, if its whole body is
@@ -2239,89 +2335,6 @@ impl<'a> Engine<'a> {
     ///
     /// `None` means "cannot tell", and the caller must then scan. `Some((min,
     /// None))` means unbounded above.
-    fn width_range(&self, start: usize, end: usize, fuel: &mut u32) -> Option<(u32, Option<u32>)> {
-        let mut lo = 0u32;
-        let mut hi = Some(0u32);
-        let mut pc = start;
-        while pc < end {
-            if *fuel == 0 {
-                return None;
-            }
-            *fuel -= 1;
-            match self.prog.insts.get(pc)? {
-                Inst::Nop
-                | Inst::Save(_)
-                | Inst::Keep
-                | Inst::Assert(_)
-                | Inst::PushOptions(_, _)
-                | Inst::PopOptions
-                | Inst::Callout { .. } => pc += 1,
-                Inst::Char(_)
-                | Inst::Class { .. }
-                | Inst::Any { .. }
-                | Inst::SuperAny
-                | Inst::GeneralNewline
-                | Inst::TextSegment => {
-                    lo += 1;
-                    hi = hi.map(|h| h + 1);
-                    pc += 1;
-                }
-                Inst::Literal(v) => {
-                    let n = v.len() as u32;
-                    lo += n;
-                    hi = hi.map(|h| h + n);
-                    pc += 1;
-                }
-                Inst::Look { after, .. } => pc = *after as usize,
-                Inst::Jump(j) => {
-                    let j = *j as usize;
-                    // Only follow a forward jump; a backward one is a loop we
-                    // are not going to reason about.
-                    if j <= pc {
-                        return None;
-                    }
-                    pc = j;
-                }
-                Inst::Split(a, b) => {
-                    let (a, b) = (*a as usize, *b as usize);
-                    let wa = self.width_range(a, end, fuel)?;
-                    let wb = self.width_range(b, end, fuel)?;
-                    let alt_hi = match (wa.1, wb.1) {
-                        (Some(x), Some(y)) => Some(x.max(y)),
-                        _ => None,
-                    };
-                    lo += wa.0.min(wb.0);
-                    hi = match (hi, alt_hi) {
-                        (Some(h), Some(x)) => Some(h + x),
-                        _ => None,
-                    };
-                    return Some((lo, hi));
-                }
-                Inst::Repeat {
-                    body,
-                    after,
-                    min,
-                    max,
-                    ..
-                } => {
-                    let (body, after) = (*body as usize, *after as usize);
-                    let (min, max) = (*min, *max);
-                    let w = self.width_range(body, after, fuel)?;
-                    lo += w.0.saturating_mul(min);
-                    hi = match (hi, w.1, max) {
-                        (Some(h), Some(wh), Some(m)) => Some(h + wh.saturating_mul(m)),
-                        _ => None,
-                    };
-                    pc = after;
-                }
-                // Backrefs, calls, conditionals, absent and atomic spans are
-                // not worth modelling here.
-                _ => return None,
-            }
-        }
-        Some((lo, hi))
-    }
-
     fn look(
         &mut self,
         body: usize,
@@ -2340,10 +2353,12 @@ impl<'a> Engine<'a> {
             // body's width range can end at `pos`. Without this the scan walks
             // back to offset 0 at every position, which is O(n^2) across a
             // search: `(?<=status=)\d+` over 32 KB took ~11 s.
-            let mut fuel = 512u32;
-            let (min_w, max_w) = match self.width_range(body, after, &mut fuel) {
-                Some((lo, hi)) => (lo, hi),
-                None => (0, None),
+            let (min_w, max_w) = match self.prog.behind_widths.get(body) {
+                Some(&w) => w,
+                None => {
+                    let mut fuel = 512u32;
+                    width_range(self.prog, body, after, &mut fuel).unwrap_or((0, None))
+                }
             };
             let mut p = pos;
             let mut back = 0u32;

@@ -30,6 +30,7 @@ pub fn compile(parsed: &ParseResult) -> Program {
         anchored_bol: false,
         run_head: None,
         req_scan: None,
+        behind_widths: Vec::new(),
     }
 }
 

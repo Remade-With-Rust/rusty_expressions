@@ -241,4 +241,9 @@ pub struct Program {
     /// distance that the public [`ReqLit`](super::optimize::ReqLit) cannot
     /// express.
     pub req_scan: Option<super::optimize::ReqScan>,
+    /// Width range (min, max chars) of each look-behind body, indexed by the
+    /// body's pc; `(0, None)` when unknown. Empty when there is no
+    /// look-behind. A fact about the program, so computed once here instead
+    /// of on every look-behind evaluation.
+    pub behind_widths: Vec<(u32, Option<u32>)>,
 }
