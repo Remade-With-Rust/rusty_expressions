@@ -538,8 +538,12 @@ impl<'a> Engine<'a> {
 
     fn attempt(&mut self, at: usize) -> Result<Option<Region>, Error> {
         self.reset_at(at);
-        self.longest_end = None;
-        self.longest_caps = None;
+        if self.longest {
+            // Only FIND_LONGEST ever sets these; elsewhere resetting them was
+            // a drop check on an `Option<Caps>` per attempt.
+            self.longest_end = None;
+            self.longest_caps = None;
+        }
         let ok = self.run(0, at)?;
         let ok = if self.longest {
             // The run above always reports failure in longest mode; the result
