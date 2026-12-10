@@ -6,6 +6,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
+use core::num::NonZeroUsize;
 use core::ops::Range;
 
 use super::ast::{AbsentKind, Anchor, Backref, CallTarget, CharClass, ClassItem, Cond};
@@ -27,10 +28,18 @@ use super::unicode::{self, grapheme_break};
 const INLINE_CAPS: usize = 16;
 
 struct Caps {
-    inline: [Option<usize>; INLINE_CAPS],
-    heap: Vec<Option<usize>>,
+    // A slot holds `pos + 1`, so `None` costs no extra word: half the bytes
+    // of `Option<usize>`, which every search zeroes and copies. Positions are
+    // at most `hay.len() <= isize::MAX`, so `pos + 1` cannot overflow.
+    inline: [Option<NonZeroUsize>; INLINE_CAPS],
+    heap: Vec<Option<NonZeroUsize>>,
     len: usize,
     spilled: bool,
+}
+
+#[inline(always)]
+fn enc_slot(v: Option<usize>) -> Option<NonZeroUsize> {
+    v.and_then(|p| NonZeroUsize::new(p + 1))
 }
 
 impl Caps {
@@ -49,6 +58,49 @@ impl Caps {
                 len: n,
                 spilled: true,
             }
+        }
+    }
+
+    #[inline(always)]
+    fn slots(&self) -> &[Option<NonZeroUsize>] {
+        if self.spilled {
+            &self.heap
+        } else {
+            &self.inline[..self.len]
+        }
+    }
+
+    #[inline(always)]
+    fn slots_mut(&mut self) -> &mut [Option<NonZeroUsize>] {
+        if self.spilled {
+            &mut self.heap
+        } else {
+            &mut self.inline[..self.len]
+        }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Slot `i`, or `None` when it is unset or out of range.
+    #[inline(always)]
+    fn get(&self, i: usize) -> Option<usize> {
+        self.slots().get(i).copied().flatten().map(|n| n.get() - 1)
+    }
+
+    /// Set slot `i`; out of range is ignored.
+    #[inline(always)]
+    fn set(&mut self, i: usize, v: Option<usize>) {
+        if let Some(slot) = self.slots_mut().get_mut(i) {
+            *slot = enc_slot(v);
+        }
+    }
+
+    fn clear(&mut self) {
+        for slot in self.slots_mut() {
+            *slot = None;
         }
     }
 }
@@ -72,29 +124,6 @@ impl Clone for Caps {
             };
             c.inline[..self.len].copy_from_slice(&self.inline[..self.len]);
             c
-        }
-    }
-}
-
-impl core::ops::Deref for Caps {
-    type Target = [Option<usize>];
-    #[inline(always)]
-    fn deref(&self) -> &[Option<usize>] {
-        if self.spilled {
-            &self.heap
-        } else {
-            &self.inline[..self.len]
-        }
-    }
-}
-
-impl core::ops::DerefMut for Caps {
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut [Option<usize>] {
-        if self.spilled {
-            &mut self.heap
-        } else {
-            &mut self.inline[..self.len]
         }
     }
 }
@@ -492,12 +521,8 @@ impl<'a> Engine<'a> {
     ///
     /// `retry_search` deliberately survives: it is a search-wide budget.
     fn reset_at(&mut self, at: usize) {
-        for slot in self.captures.iter_mut() {
-            *slot = None;
-        }
-        if !self.captures.is_empty() {
-            self.captures[0] = Some(at);
-        }
+        self.captures.clear();
+        self.captures.set(0, Some(at));
         self.option_stack.clear();
         self.hist.clear();
         self.options = self.base_options;
@@ -535,8 +560,8 @@ impl<'a> Engine<'a> {
         match ok {
             Some(end) => {
                 if self.captures.len() > 1 {
-                    self.captures[1] = Some(end);
-                    self.captures[0] = Some(self.keep);
+                    self.captures.set(1, Some(end));
+                    self.captures.set(0, Some(self.keep));
                 }
                 Ok(Some(self.to_region()))
             }
@@ -1719,11 +1744,11 @@ impl<'a> Engine<'a> {
                 Inst::Save(s) => {
                     let s = *s as usize;
                     if s < self.captures.len() {
-                        self.captures[s] = Some(pos);
+                        self.captures.set(s, Some(pos));
                         if s % 2 == 1 {
                             let g = s / 2;
                             if prog.history_groups.get(g).copied().unwrap_or(false) {
-                                if let Some(st) = self.captures.get(s - 1).copied().flatten() {
+                                if let Some(st) = self.captures.get(s - 1) {
                                     self.hist.push((g, st, pos));
                                 }
                             }
@@ -2622,8 +2647,8 @@ impl<'a> Engine<'a> {
     fn group_span(&self, n: usize) -> Option<(usize, usize)> {
         let i = n * 2;
         match (
-            self.captures.get(i).copied().flatten(),
-            self.captures.get(i + 1).copied().flatten(),
+            self.captures.get(i),
+            self.captures.get(i + 1),
         ) {
             (Some(a), Some(b)) if a <= b && b <= self.hay.len() => Some((a, b)),
             _ => None,
@@ -2745,8 +2770,8 @@ impl<'a> Engine<'a> {
         let recursive = call_pc > open && call_pc < close;
         let saved = if recursive {
             Some((
-                self.captures.get(idx * 2).copied().flatten(),
-                self.captures.get(idx * 2 + 1).copied().flatten(),
+                self.captures.get(idx * 2),
+                self.captures.get(idx * 2 + 1),
             ))
         } else {
             None
@@ -2754,12 +2779,8 @@ impl<'a> Engine<'a> {
         let r = self.run_until(open, close + 1, pos)?;
         if r.is_some() {
             if let Some((a, b)) = saved {
-                if let Some(slot) = self.captures.get_mut(idx * 2) {
-                    *slot = a;
-                }
-                if let Some(slot) = self.captures.get_mut(idx * 2 + 1) {
-                    *slot = b;
-                }
+                self.captures.set(idx * 2, a);
+                self.captures.set(idx * 2 + 1, b);
             }
         }
         Ok(r)
@@ -3056,8 +3077,8 @@ impl<'a> Engine<'a> {
         let mut r = Region::with_names(n, self.prog.has_named);
         if n == 1 {
             // Whole match only: no per-group loop, no name lookup.
-            let a = self.captures.first().copied().flatten();
-            let b = self.captures.get(1).copied().flatten();
+            let a = self.captures.get(0);
+            let b = self.captures.get(1);
             r.captures[0] = match (a, b) {
                 (Some(a), Some(b)) if a <= b => Some(a..b),
                 _ => None,
@@ -3066,8 +3087,8 @@ impl<'a> Engine<'a> {
             return r;
         }
         for i in 0..n {
-            let a = self.captures.get(i * 2).copied().flatten();
-            let b = self.captures.get(i * 2 + 1).copied().flatten();
+            let a = self.captures.get(i * 2);
+            let b = self.captures.get(i * 2 + 1);
             r.captures[i] = match (a, b) {
                 (Some(a), Some(b)) if a <= b => Some(a..b),
                 _ => None,
@@ -3084,8 +3105,8 @@ impl<'a> Engine<'a> {
         if self.hist.is_empty() {
             return None;
         }
-        let a = self.captures.first().copied().flatten()?;
-        let b = self.captures.get(1).copied().flatten()?;
+        let a = self.captures.get(0)?;
+        let b = self.captures.get(1)?;
         let mut root = CaptureTree {
             group: 0,
             range: a..b,
