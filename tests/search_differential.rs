@@ -37,6 +37,9 @@ const PATS: &[&str] = &[
     r"x|yz|zzz|w", r"(ab|cd)+", r"\bab|cd\b", r"(?m)^ab|cd", r"ab|\d+",
     // misc anchors / delimiters
     r"`[a-z]+`", r"\*\*[^*\n]+\*\*", r"^ab", r"(?m)^\w+", r"\bab\b", r"a.*b",
+    // one character then a class: the two-byte filter
+    r"\*[^*\n]+\*", r"`[^`\n]+`", r"a[^a]", r"a[bc]+", r"(?i)a[b-c]+", r"(?i)k[a-b]+", r"x\w+",
+    r"a[^\x{e9}]+", r"(?m)^a[b-c]+", r"\ba[b-c]+",
 ];
 
 const ALPHA: &[&str] = &[

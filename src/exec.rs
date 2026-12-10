@@ -1076,12 +1076,19 @@ fn width_range(prog: &Program, start: usize, end: usize, fuel: &mut u32) -> Opti
     Some((lo, hi))
 }
 
-/// Derive what needs the lead set, once it is known: the literal-alternation
-/// filter (which only takes the literal slot when nothing else holds it) and
-/// the range form of the set.
+/// Derive what needs the lead set, once it is known: the two-byte filter
+/// (which takes the literal slot when it is empty, or holds only a single
+/// byte at the match start -- which the pair refines) and the range form of
+/// the set.
 pub(crate) fn finish_lead(prog: &mut Program) {
     prog.lead_ranges = prog.lead.and_then(|l| super::optimize::LeadRanges::of(&l.set));
-    if prog.req_scan.is_none() {
+    let weak = match &prog.req_scan {
+        None => true,
+        Some(r) => {
+            r.bytes.len() == 1 && r.min_dist == 0 && r.max_dist == Some(0) && r.run_class.is_none() && !r.icase
+        }
+    };
+    if weak {
         if let (Some(l), Some(p)) = (prog.lead, prog.lead_pair) {
             prog.req_scan = Some(super::optimize::ReqScan::pair(l, p));
         }
@@ -1123,6 +1130,33 @@ fn second_bytes(prog: &Program, mut pc: usize, mut cur: Options, set: &mut [u64;
                 } else {
                     add(c1);
                 }
+                return Some(());
+            }
+            // One ASCII character, then a class (alone or as a repeat of at
+            // least one): the second byte is a member's first byte. Members
+            // below U+0080 come from the bitmap built under the options in
+            // force; any non-ASCII lead byte is admitted wholesale.
+            Inst::Char(c0) if *c0 <= 0x7F => {
+                let c0 = *c0 as u8;
+                if cur.contains(Options::IGNORECASE) && c0.eq_ignore_ascii_case(&b'k') {
+                    return None;
+                }
+                let class_pc = match prog.insts.get(pc + 1)? {
+                    Inst::Class { .. } => pc + 1,
+                    Inst::Repeat { body, min, .. } if *min >= 1 => match prog.insts.get(*body as usize)? {
+                        Inst::Class { .. } => *body as usize,
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                let plan = prog.class_plans.get(class_pc).copied().flatten()?;
+                if plan.options != cur {
+                    return None;
+                }
+                set[0] |= plan.ascii[0];
+                set[1] |= plan.ascii[1];
+                set[2] = u64::MAX;
+                set[3] = u64::MAX;
                 return Some(());
             }
             _ => return None,
