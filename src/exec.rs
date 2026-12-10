@@ -251,6 +251,11 @@ pub fn search(
         prog.req_scan.as_ref()
     };
     let mut req_q: Option<usize> = None;
+    // Start of the class run ending at `req_q`, for a run-anchored literal:
+    // the same for every position until the occurrence changes, so walked
+    // once per occurrence rather than once per position (O(len^2) per run).
+    let mut run_q = usize::MAX;
+    let mut run_start = 0usize;
     let bol_only = prog.anchored_bol && !whole && enc.self_sync();
     // A `^`-anchored pattern whose required literal sits at the match start:
     // the candidate set is "line start followed by that literal", which one
@@ -340,7 +345,15 @@ pub fn search(
             };
             // Earliest start that could still reach this occurrence.
             let floor = match rl.run_class {
-                Some(cpc) => super::optimize::class_run_start(prog, cpc as usize, hay, pos, q),
+                Some(cpc) => {
+                    if run_q != q {
+                        // Bounded below by today's `pos`; later positions only
+                        // grow, so `max(pos, run_start)` stays exact.
+                        run_start = super::optimize::class_run_start(prog, cpc as usize, hay, pos, q);
+                        run_q = q;
+                    }
+                    run_start.max(pos)
+                }
                 None => match rl.max_dist {
                     Some(d) => q.saturating_add_signed(-d),
                     None => pos,
