@@ -154,6 +154,9 @@ pub struct Engine<'a> {
     /// out thousands of retries before a count limit set for pathological
     /// backtracking would fire.
     rdepth: u32,
+    /// pc of the opening class repeat's body when the search may skip past a
+    /// failed attempt's class run (see `run_head_of`); `usize::MAX` otherwise.
+    run_head: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -188,11 +191,15 @@ pub fn search(
     let mut best: Option<Region> = None;
     let whole = options.contains(Options::MATCH_WHOLE_STRING);
     let lead = prog.lead;
-    let run_head = match prog.run_head {
-        Some((cpc, built)) if built == options && !whole && enc.self_sync() => Some(cpc as usize),
-        _ => None,
-    };
     let mut eng = Engine::new(prog, hay, enc, options, param, user_props, start);
+    // The opening class run, for resuming past a failed attempt's run. The
+    // engine reports it through `skip_to`, which `(*SKIP)` also uses: a
+    // program with a run head has no verbs, so the two never meet.
+    if let Some((cpc, built)) = prog.run_head {
+        if built == options && !whole && enc.self_sync() {
+            eng.run_head = cpc as usize;
+        }
+    }
     eng.bol_guaranteed = prog.anchored_bol
         && !options.contains(Options::NOTBOL)
         && !whole
@@ -386,13 +393,6 @@ pub fn search(
                 if pos == end {
                     break;
                 }
-                if let Some(cpc) = run_head {
-                    if let Some(n) = run_head_skip(prog, cpc, hay, pos) {
-                        super::count::tick_req_skip((n - pos) as u64);
-                        pos = n;
-                        continue;
-                    }
-                }
                 let n = if single_byte { pos + 1 } else { next_pos(enc, hay, pos) };
                 if n <= pos {
                     break;
@@ -467,6 +467,7 @@ impl<'a> Engine<'a> {
             bol_guaranteed: false,
             attempt_start: 0,
             rdepth: 0,
+            run_head: usize::MAX,
         }
     }
 
@@ -937,26 +938,6 @@ fn run_head_of(prog: &Program, options: Options) -> Option<(u16, Options)> {
         }
     }
     None
-}
-
-/// Where to resume after a failed attempt at `pos`, given the opening class
-/// run (see [`run_head_of`]); `None` when the byte at `pos` is outside it.
-///
-/// Only ASCII bytes are trusted: the bitmap is exact there and silent above,
-/// so the run stops at the first non-ASCII byte.
-#[inline]
-fn run_head_skip(prog: &Program, class_pc: usize, hay: &[u8], pos: usize) -> Option<usize> {
-    let plan = prog.class_plans.get(class_pc).copied().flatten()?;
-    let mut r = pos;
-    while r < hay.len() && hay[r] < 0x80 && plan.hit(u32::from(hay[r])) {
-        r += 1;
-    }
-    if r == pos {
-        return None;
-    }
-    // `hay[pos..r]` is in the class, so `r` itself is dead too; step past it
-    // when it is a whole ASCII character.
-    Some(if r < hay.len() && hay[r] < 0x80 { r + 1 } else { r })
 }
 
 /// Does every match have to start at a line beginning?
@@ -1885,6 +1866,15 @@ impl<'a> Engine<'a> {
             }
             // The run stayed ASCII to the end of what the class admits.
             if p >= hay_end || hay[p] < 0x80 {
+                if class_pc == self.run_head && pos == self.attempt_start && p > pos {
+                    // `hay[pos..p]` is the whole opening run. Should this
+                    // attempt fail, no start up to `p` can match. Only the
+                    // absent operator narrows `hay_end`, and a run-head
+                    // program has none, so below the end `hay[p]` is an
+                    // ASCII non-member (the test above): resume past it.
+                    debug_assert_eq!(hay_end, self.hay.len());
+                    self.skip_to = Some(if p < self.hay.len() { p + 1 } else { p });
+                }
                 if c < min {
                     return Ok(None);
                 }
