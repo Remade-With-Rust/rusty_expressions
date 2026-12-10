@@ -803,3 +803,35 @@ fn find_at_rejects_positions_past_the_haystack() {
     let re = Regex::new_str("a", Options::NONE, Syntax::ONIGURUMA).unwrap();
     assert!(re.find_at(hay, 99).is_err());
 }
+
+/// A run-anchored required literal (the closing delimiter after a class run
+/// that excludes it) must not let the search skip a prefix that precedes the
+/// run, such as the opening delimiter. Regressed in 0.2.5: `` `[a-z]+` ``
+/// found nothing in "`strict`".
+#[test]
+fn reqlit_run_anchor_respects_prefix() {
+    let cases: &[(&str, &str, Option<std::ops::Range<usize>>)] = &[
+        ("`[a-z]+`", "`strict`", Some(0..8)),
+        ("`[a-z]+`", " `strict`", Some(1..9)),
+        ("`[a-z]+`", "`strict` ", Some(0..8)),
+        ("`[a-z]+`", "ab `cd` `ef`", Some(3..7)),
+        ("`([^`\n]+)`", "`strict`", Some(0..8)),
+        (r"\*\*([^*\n]+)\*\*", "**x**", Some(0..5)),
+        (r"\*\*([^*\n]+)\*\*", "a **bold** b", Some(2..10)),
+        (r"\d[a-z]+;", "x 7abc; y", Some(2..7)),
+        ("ab[a-z]+;", "zz abxyz;", Some(3..9)),
+        // Run at the match start: the trick still applies and must still work.
+        (r"[\w.]+@[\w.]+", "mail bob.x@ex.com now", Some(5..17)),
+        ("`[a-z]+`", "`no close", None),
+    ];
+    for (pat, hay, want) in cases {
+        let re = Regex::new_str(pat, Options::NONE, Syntax::ONIGURUMA).unwrap();
+        let got = re.search(hay.as_bytes()).unwrap().map(|m| m.range());
+        assert_eq!(&got, want, "pattern {pat:?} on {hay:?}");
+        // Differential: search must agree with the first find_at hit.
+        let brute = (0..=hay.len())
+            .find_map(|i| re.find_at(hay.as_bytes(), i).unwrap())
+            .map(|m| m.range());
+        assert_eq!(got, brute, "search vs find_at for {pat:?} on {hay:?}");
+    }
+}

@@ -406,7 +406,9 @@ Search-position filters, each provably unable to change a match:
   unbounded class run that cannot match its first byte. That is what makes an
   unbounded distance usable: the match must begin at or after the start of the
   run ending at the literal. `[\w.]+@[\w.]+\.\w+` went 48_201 start positions
-  to 242
+  to 242. *Only sound when the run opens every match* -- with a prefix such as
+  the quote in `` `[a-z]+` `` the match starts before the run; that was a
+  search bug until 0.2.6 (see Phase 6)
 - `Program::anchored_bol` -- `^`-anchored patterns only consider line starts,
   found by scanning for a newline; fused with the required-literal check when
   the literal sits at the match start
@@ -445,6 +447,78 @@ Bugs these gates caught while optimizing, each fixed:
   `define_user_property` refreshed only `lead`, so the stale bitmap let the
   required-literal filter skip past real matches. All class-derived tables are
   now rebuilt whenever the property set changes
+
+### Phase 6 -- Deterministic instruction campaign (2026-12-10)
+
+**Instrument.** `tools/ir-fuel/measure.sh`: the workload compiled to
+wasm32 and run under wasmtime with fuel metering, which counts executed wasm
+operators exactly -- re-runs and rebuilds agree to the unit, so a 100-unit
+change is a verdict. wasm32 is also a shipping target. Two workloads with
+different shapes, both quoted on every change: **A** (prose + logs, 16 KB
+each, find-all over the 19 Phase 5 patterns) and **B** (600 short
+markdown/code lines x 11 highlighter patterns: per-call cost dominates).
+Checksum, call and match counts are work-parity anchors and never moved. The
+`expr-count` model (`--example work`) was kept as a diagnostic only: its fixed
+weights over-price `Engine::new` (250, from when it allocated) and under-price
+byte scans (1 per byte), so it ranked the two biggest veins wrongly.
+
+**Result.** A 70_312_394 -> 43_478_684 (-38.2%); B 25_379_539 ->
+17_113_214 (-32.6%). No wall-clock claim is made from these counts.
+
+| Vein | Change | A | B |
+|---|---|---:|---:|
+| class runs | skip the rest of a failed attempt's opening class run | -12.36M | +0.18M |
+| class runs | VM reports the run end via `skip_to` (no rescan, no loop branch) | -0.38M | -0.11M |
+| class runs | one bitmap lookup per run-start walk | -0.38M | 0 |
+| class runs | run-anchored floor walked once per literal occurrence | -0.74M | +0.04M |
+| look-behind | leading look-behind literal as a negative-distance `ReqScan` | -6.71M | +0.01M |
+| look-behind | width ranges computed once per program | -0.04M | 0 |
+| look-behind | literal body is one slice compare | -0.12M | 0 |
+| literals | case-insensitive ASCII required literal (split around `k`) | -0.92M | +0.20M |
+| literals | first+second-byte filter for literal alternations | -0.52M | -4.27M |
+| literals | the same filter for one character followed by a class | 0 | -0.28M |
+| byte scans | SWAR `memchr` (LLVM does not vectorize `iter().position`) | -2.29M | -2.67M |
+| byte scans | SWAR case-folding scan | -0.23M | 0 |
+| byte scans | SWAR scan for lead sets of <= 4 ranges | -0.36M | -0.51M |
+| per call | capture slots as `Option<NonZeroUsize>` (pos + 1) | -0.59M | -0.36M |
+| per call | `Region` built by one exact-size collect | -1.04M | -0.45M |
+| per call | FIND_LONGEST state reset only in that mode | -0.16M | -0.04M |
+
+Every B increase above is code generation in the search loop, not work: B's
+work counters were checked byte-identical where it mattered.
+
+**Refuted, with numbers** (do not retry without a new reason):
+
+- Memoizing the opening run across attempts: saved 60_009 class tests on
+  `(\w+) \1` but A +55_461 / B +100_066 -- three more `Engine` fields cost
+  ~10.8 units on every search.
+- `\b`-headed run skip: no start position saved on either workload; A +4_814
+  / B +52_043 from codegen alone.
+- Any new per-position block in the search loop. A look-behind filter as its
+  own block: B +305_889 (riding the literal slot: +13_992). A pair filter as
+  its own block: A +353_650. A pair block that never fired: A +1_012_290 /
+  B +656_563. New filters ride the existing literal slot (`ReqScan`).
+- VM case-insensitive literal via `eq_ignore_ascii_case`: A +1_995 /
+  B +77_800 (the model claimed -179_304).
+- SWAR class-run measurement in `repeat_simple_class`: A +2_971_806 /
+  B +244_470 -- prose runs are ~5 bytes, below the constant setup.
+- Re-applying the literal floor after the lead filter moves: A -60_300 /
+  B +20_564, or A +49_772 when restricted to run-anchored literals.
+- Checking whole opening literals in the pair filter: A -120_619 /
+  B +4_646, hit-rate dependent (`INFO|WARN|...` +28_613).
+
+**Gates**, all zero after the campaign: unit and integration tests (default
+and no-default features), the new `tests/search_differential.rs` (search vs
+brute-force `find_at`, single and find-all, with the shapes above), the fold
+test pinning KELVIN SIGN as the only non-ASCII fold into ASCII, randomized
+SWAR kernel tests, and every Phase 5 oracle gate (`prefilter_diff`,
+`constructs_diff`, `audit`, `verbs`, `gcall`, `classesc`, `emptyline`,
+50/50 harvested vectors). Builds on 1.85.
+
+**Where the rest is.** `(\w+) \1` is still 13.8M of A at ~1_300 units per
+attempt with ~5 VM steps: the VM's per-step overhead (`run_stop`
+recursion, retry and depth checks), not the scan. B is dominated by per-call
+cost; the next lever is an API that reuses one `Region` across matches.
 
 ## 5. Design decisions (locked for v0.4 / Phase 0)
 

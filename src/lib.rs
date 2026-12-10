@@ -136,6 +136,7 @@ impl Regex {
         let options = options.union(syntax.options);
         exec::analyze(&mut prog, enc, options, &[]);
         prog.lead = exec::compute_lead(&prog, enc, options, &[]);
+        exec::finish_lead(&mut prog);
         Ok(Self {
             prog,
             enc,
@@ -172,6 +173,7 @@ impl Regex {
         // skipping past real matches.
         exec::analyze(&mut self.prog, self.enc, self.options, &self.user_props);
         self.prog.lead = exec::compute_lead(&self.prog, self.enc, self.options, &self.user_props);
+        exec::finish_lead(&mut self.prog);
     }
 
     pub fn is_match(&self, hay: impl AsRef<[u8]>) -> Result<bool, Error> {

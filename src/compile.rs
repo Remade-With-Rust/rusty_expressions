@@ -28,6 +28,11 @@ pub fn compile(parsed: &ParseResult) -> Program {
         literal_bytes: Vec::new(),
         req_lit: None,
         anchored_bol: false,
+        run_head: None,
+        req_scan: None,
+        behind_widths: Vec::new(),
+        lead_pair: None,
+        lead_ranges: None,
     }
 }
 

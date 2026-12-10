@@ -232,4 +232,26 @@ pub struct Program {
     /// one scan enumerates -- far rarer than the first byte of the literal
     /// that follows.
     pub anchored_bol: bool,
+    /// Every match opens with a repeat of this `Class` (pc), and nothing
+    /// before it consumes input or depends on where the match starts. Paired
+    /// with the options its bitmap was built under; see `run_head_skip`.
+    pub run_head: Option<(u16, super::syntax::Options)>,
+    /// What the search's literal filter actually scans for: `req_lit`, or
+    /// failing that a leading look-behind literal, which sits at a negative
+    /// distance that the public [`ReqLit`](super::optimize::ReqLit) cannot
+    /// express.
+    pub req_scan: Option<super::optimize::ReqScan>,
+    /// Width range (min, max chars) of each look-behind body, indexed by the
+    /// body's pc; `(0, None)` when unknown. Empty when there is no
+    /// look-behind. A fact about the program, so computed once here instead
+    /// of on every look-behind evaluation.
+    pub behind_widths: Vec<(u32, Option<u32>)>,
+    /// Bytes that may follow a match's first byte, when every match opens
+    /// with an ASCII literal of at least two characters (a literal
+    /// alternation such as `fox|dog|cat`). Bit `b` set means `b` may.
+    pub lead_pair: Option<[u64; 4]>,
+    /// The lead set as at most four ASCII ranges plus, optionally, every
+    /// non-ASCII byte, for the eight-bytes-a-step scan; `None` when the set
+    /// has no such form.
+    pub lead_ranges: Option<super::optimize::LeadRanges>,
 }

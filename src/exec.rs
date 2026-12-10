@@ -6,6 +6,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
+use core::num::NonZeroUsize;
 use core::ops::Range;
 
 use super::ast::{AbsentKind, Anchor, Backref, CallTarget, CharClass, ClassItem, Cond};
@@ -27,10 +28,18 @@ use super::unicode::{self, grapheme_break};
 const INLINE_CAPS: usize = 16;
 
 struct Caps {
-    inline: [Option<usize>; INLINE_CAPS],
-    heap: Vec<Option<usize>>,
+    // A slot holds `pos + 1`, so `None` costs no extra word: half the bytes
+    // of `Option<usize>`, which every search zeroes and copies. Positions are
+    // at most `hay.len() <= isize::MAX`, so `pos + 1` cannot overflow.
+    inline: [Option<NonZeroUsize>; INLINE_CAPS],
+    heap: Vec<Option<NonZeroUsize>>,
     len: usize,
     spilled: bool,
+}
+
+#[inline(always)]
+fn enc_slot(v: Option<usize>) -> Option<NonZeroUsize> {
+    v.and_then(|p| NonZeroUsize::new(p + 1))
 }
 
 impl Caps {
@@ -49,6 +58,49 @@ impl Caps {
                 len: n,
                 spilled: true,
             }
+        }
+    }
+
+    #[inline(always)]
+    fn slots(&self) -> &[Option<NonZeroUsize>] {
+        if self.spilled {
+            &self.heap
+        } else {
+            &self.inline[..self.len]
+        }
+    }
+
+    #[inline(always)]
+    fn slots_mut(&mut self) -> &mut [Option<NonZeroUsize>] {
+        if self.spilled {
+            &mut self.heap
+        } else {
+            &mut self.inline[..self.len]
+        }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Slot `i`, or `None` when it is unset or out of range.
+    #[inline(always)]
+    fn get(&self, i: usize) -> Option<usize> {
+        self.slots().get(i).copied().flatten().map(|n| n.get() - 1)
+    }
+
+    /// Set slot `i`; out of range is ignored.
+    #[inline(always)]
+    fn set(&mut self, i: usize, v: Option<usize>) {
+        if let Some(slot) = self.slots_mut().get_mut(i) {
+            *slot = enc_slot(v);
+        }
+    }
+
+    fn clear(&mut self) {
+        for slot in self.slots_mut() {
+            *slot = None;
         }
     }
 }
@@ -72,29 +124,6 @@ impl Clone for Caps {
             };
             c.inline[..self.len].copy_from_slice(&self.inline[..self.len]);
             c
-        }
-    }
-}
-
-impl core::ops::Deref for Caps {
-    type Target = [Option<usize>];
-    #[inline(always)]
-    fn deref(&self) -> &[Option<usize>] {
-        if self.spilled {
-            &self.heap
-        } else {
-            &self.inline[..self.len]
-        }
-    }
-}
-
-impl core::ops::DerefMut for Caps {
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut [Option<usize>] {
-        if self.spilled {
-            &mut self.heap
-        } else {
-            &mut self.inline[..self.len]
         }
     }
 }
@@ -154,6 +183,9 @@ pub struct Engine<'a> {
     /// out thousands of retries before a count limit set for pathological
     /// backtracking would fire.
     rdepth: u32,
+    /// pc of the opening class repeat's body when the search may skip past a
+    /// failed attempt's class run (see `run_head_of`); `usize::MAX` otherwise.
+    run_head: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -189,6 +221,14 @@ pub fn search(
     let whole = options.contains(Options::MATCH_WHOLE_STRING);
     let lead = prog.lead;
     let mut eng = Engine::new(prog, hay, enc, options, param, user_props, start);
+    // The opening class run, for resuming past a failed attempt's run. The
+    // engine reports it through `skip_to`, which `(*SKIP)` also uses: a
+    // program with a run head has no verbs, so the two never meet.
+    if let Some((cpc, built)) = prog.run_head {
+        if built == options && !whole && enc.self_sync() {
+            eng.run_head = cpc as usize;
+        }
+    }
     eng.bol_guaranteed = prog.anchored_bol
         && !options.contains(Options::NOTBOL)
         && !whole
@@ -208,15 +248,20 @@ pub fn search(
     let req = if whole || !enc.self_sync() {
         None
     } else {
-        prog.req_lit.as_ref()
+        prog.req_scan.as_ref()
     };
     let mut req_q: Option<usize> = None;
+    // Start of the class run ending at `req_q`, for a run-anchored literal:
+    // the same for every position until the occurrence changes, so walked
+    // once per occurrence rather than once per position (O(len^2) per run).
+    let mut run_q = usize::MAX;
+    let mut run_start = 0usize;
     let bol_only = prog.anchored_bol && !whole && enc.self_sync();
     // A `^`-anchored pattern whose required literal sits at the match start:
     // the candidate set is "line start followed by that literal", which one
     // fused loop settles without also running the generic literal scan.
     let bol_lit: Option<&[u8]> = if bol_only {
-        req.filter(|r| r.min_dist == 0 && r.max_dist == Some(0))
+        req.filter(|r| r.min_dist == 0 && r.max_dist == Some(0) && !r.icase)
             .map(|r| r.bytes.as_slice())
     } else {
         None
@@ -243,7 +288,7 @@ pub fn search(
                         None => break,
                     }
                 }
-                match hay[pos..scan_end].iter().position(|&b| b == b'\n') {
+                match super::optimize::memchr(b'\n', &hay[pos..scan_end]) {
                     Some(off) => {
                         super::count::tick_byte_scan(off as u64 + 1);
                         let n = pos + off + 1;
@@ -265,14 +310,30 @@ pub fn search(
         let bol_pos = pos;
         if bol_lit.is_none() {
         if let Some(rl) = req {
-            let need_from = pos.saturating_add(rl.min_dist as usize);
+        if let Some((ref l, ref second)) = rl.pair {
+            // A literal alternation: first and second byte together.
+            match scan_lead_pair(hay, pos, scan_end, l, prog.lead_ranges.as_ref(), second) {
+                Some(n) => {
+                    super::count::tick_byte_scan((n - pos) as u64);
+                    pos = n;
+                }
+                None => break,
+            }
+        } else {
+            // An occurrence may begin before `pos` (a look-behind literal).
+            let need_from = pos.saturating_add_signed(rl.min_dist);
             if need_from > lit_end {
                 break;
             }
             if req_q.map(|q| q < need_from).unwrap_or(true) {
                 super::count::tick_req_scan();
-                req_q = super::optimize::find_bytes(&hay[need_from..lit_end], &rl.bytes)
-                    .map(|off| need_from + off);
+                let tail = &hay[need_from..lit_end];
+                let found = if rl.icase {
+                    super::optimize::find_bytes_icase(tail, &rl.bytes)
+                } else {
+                    super::optimize::find_bytes(tail, &rl.bytes)
+                };
+                req_q = found.map(|off| need_from + off);
                 if req_q.is_none() {
                     // The literal does not occur again, so nothing can match.
                     break;
@@ -284,9 +345,17 @@ pub fn search(
             };
             // Earliest start that could still reach this occurrence.
             let floor = match rl.run_class {
-                Some(cpc) => super::optimize::class_run_start(prog, cpc as usize, hay, pos, q),
+                Some(cpc) => {
+                    if run_q != q {
+                        // Bounded below by today's `pos`; later positions only
+                        // grow, so `max(pos, run_start)` stays exact.
+                        run_start = super::optimize::class_run_start(prog, cpc as usize, hay, pos, q);
+                        run_q = q;
+                    }
+                    run_start.max(pos)
+                }
                 None => match rl.max_dist {
-                    Some(d) => q.saturating_sub(d as usize),
+                    Some(d) => q.saturating_add_signed(-d),
                     None => pos,
                 },
             };
@@ -300,6 +369,7 @@ pub fn search(
             }
         }
         }
+        }
         // Skip start positions no match can begin at. When the fused
         // line-start path already matched the required literal here, the first
         // byte is known good and this test is dead work.
@@ -308,7 +378,7 @@ pub fn search(
                 if pos >= scan_end {
                     break;
                 }
-                match scan_lead(&hay[pos..scan_end], lead) {
+                match scan_lead(&hay[pos..scan_end], lead, prog.lead_ranges.as_ref()) {
                     Some(off) => {
                         super::count::tick_byte_scan(off as u64);
                         pos += off;
@@ -456,6 +526,7 @@ impl<'a> Engine<'a> {
             bol_guaranteed: false,
             attempt_start: 0,
             rdepth: 0,
+            run_head: usize::MAX,
         }
     }
 
@@ -463,12 +534,8 @@ impl<'a> Engine<'a> {
     ///
     /// `retry_search` deliberately survives: it is a search-wide budget.
     fn reset_at(&mut self, at: usize) {
-        for slot in self.captures.iter_mut() {
-            *slot = None;
-        }
-        if !self.captures.is_empty() {
-            self.captures[0] = Some(at);
-        }
+        self.captures.clear();
+        self.captures.set(0, Some(at));
         self.option_stack.clear();
         self.hist.clear();
         self.options = self.base_options;
@@ -484,8 +551,12 @@ impl<'a> Engine<'a> {
 
     fn attempt(&mut self, at: usize) -> Result<Option<Region>, Error> {
         self.reset_at(at);
-        self.longest_end = None;
-        self.longest_caps = None;
+        if self.longest {
+            // Only FIND_LONGEST ever sets these; elsewhere resetting them was
+            // a drop check on an `Option<Caps>` per attempt.
+            self.longest_end = None;
+            self.longest_caps = None;
+        }
         let ok = self.run(0, at)?;
         let ok = if self.longest {
             // The run above always reports failure in longest mode; the result
@@ -506,8 +577,8 @@ impl<'a> Engine<'a> {
         match ok {
             Some(end) => {
                 if self.captures.len() > 1 {
-                    self.captures[1] = Some(end);
-                    self.captures[0] = Some(self.keep);
+                    self.captures.set(1, Some(end));
+                    self.captures.set(0, Some(self.keep));
                 }
                 Ok(Some(self.to_region()))
             }
@@ -568,7 +639,7 @@ fn search_ascii_literal(
     let mut p = start;
     let limit = end.min(hay.len());
     while p + lit.len() <= limit {
-        match hay[p..limit].iter().position(|&b| b == first) {
+        match super::optimize::memchr(first, &hay[p..limit]) {
             Some(off) => {
                 super::count::tick_byte_scan(off as u64 + 1);
                 p += off;
@@ -606,13 +677,17 @@ fn search_ascii_literal(
 
 /// Offset of the first byte in `hay` that `lead` admits.
 ///
-/// Split so the single-byte case keeps the equality-compare loop LLVM already
-/// turns into a vector scan; the general case tests the 256-bit set.
+/// Split so the single-byte case takes the eight-bytes-a-step [`memchr`]
+/// (LLVM does not vectorize `iter().position`); the general case tests the
+/// 256-bit set.
+///
+/// [`memchr`]: super::optimize::memchr
 #[inline]
-fn scan_lead(hay: &[u8], lead: &Lead) -> Option<usize> {
-    match lead.single {
-        Some(fb) => hay.iter().position(|&b| b == fb),
-        None => hay.iter().position(|&b| lead.contains(b)),
+fn scan_lead(hay: &[u8], lead: &Lead, ranges: Option<&super::optimize::LeadRanges>) -> Option<usize> {
+    match (lead.single, ranges) {
+        (Some(fb), _) => super::optimize::memchr(fb, hay),
+        (None, Some(r)) => r.find(hay),
+        (None, None) => hay.iter().position(|&b| lead.contains(b)),
     }
 }
 
@@ -886,6 +961,315 @@ pub(crate) fn analyze(
 
     prog.req_lit = super::optimize::required_literal(prog, enc.self_sync(), options);
     prog.anchored_bol = starts_with_bol(prog);
+    prog.run_head = run_head_of(prog, options);
+    if prog.insts.iter().any(|i| matches!(i, Inst::Look { behind: true, .. })) {
+        let mut widths = alloc::vec![(0u32, None); n];
+        for pc in 0..n {
+            if let Inst::Look { body, after, behind: true, .. } = prog.insts[pc] {
+                let mut fuel = 512u32;
+                widths[body as usize] =
+                    width_range(prog, body as usize, after as usize, &mut fuel).unwrap_or((0, None));
+            }
+        }
+        prog.behind_widths = widths;
+    }
+    prog.lead_pair = if enc.self_sync() {
+        let mut set = [0u64; 4];
+        second_bytes(prog, 0, options, &mut set, &mut 64).map(|()| set)
+    } else {
+        None
+    };
+    prog.req_scan = match &prog.req_lit {
+        Some(r) => Some(super::optimize::ReqScan::from_req(r)),
+        None if enc.self_sync() => behind_lit_of(prog, options)
+            .map(super::optimize::ReqScan::behind)
+            .or_else(|| {
+                super::optimize::required_literal_icase(prog, true, options)
+                    .map(|r| super::optimize::ReqScan::from_icase(&r))
+            }),
+        None => None,
+    };
+}
+
+/// Width range (min chars, max chars or `None` if unbounded) of the
+/// instructions `start..end`, or `None` when it cannot be modelled.
+fn width_range(prog: &Program, start: usize, end: usize, fuel: &mut u32) -> Option<(u32, Option<u32>)> {
+    let mut lo = 0u32;
+    let mut hi = Some(0u32);
+    let mut pc = start;
+    while pc < end {
+        if *fuel == 0 {
+            return None;
+        }
+        *fuel -= 1;
+        match prog.insts.get(pc)? {
+            Inst::Nop
+            | Inst::Save(_)
+            | Inst::Keep
+            | Inst::Assert(_)
+            | Inst::PushOptions(_, _)
+            | Inst::PopOptions
+            | Inst::Callout { .. } => pc += 1,
+            Inst::Char(_)
+            | Inst::Class { .. }
+            | Inst::Any { .. }
+            | Inst::SuperAny
+            | Inst::GeneralNewline
+            | Inst::TextSegment => {
+                lo += 1;
+                hi = hi.map(|h| h + 1);
+                pc += 1;
+            }
+            Inst::Literal(v) => {
+                let n = v.len() as u32;
+                lo += n;
+                hi = hi.map(|h| h + n);
+                pc += 1;
+            }
+            Inst::Look { after, .. } => pc = *after as usize,
+            Inst::Jump(j) => {
+                let j = *j as usize;
+                // Only follow a forward jump; a backward one is a loop we
+                // are not going to reason about.
+                if j <= pc {
+                    return None;
+                }
+                pc = j;
+            }
+            Inst::Split(a, b) => {
+                let (a, b) = (*a as usize, *b as usize);
+                let wa = width_range(prog, a, end, fuel)?;
+                let wb = width_range(prog, b, end, fuel)?;
+                let alt_hi = match (wa.1, wb.1) {
+                    (Some(x), Some(y)) => Some(x.max(y)),
+                    _ => None,
+                };
+                lo += wa.0.min(wb.0);
+                hi = match (hi, alt_hi) {
+                    (Some(h), Some(x)) => Some(h + x),
+                    _ => None,
+                };
+                return Some((lo, hi));
+            }
+            Inst::Repeat {
+                body,
+                after,
+                min,
+                max,
+                ..
+            } => {
+                let (body, after) = (*body as usize, *after as usize);
+                let (min, max) = (*min, *max);
+                let w = width_range(prog, body, after, fuel)?;
+                lo += w.0.saturating_mul(min);
+                hi = match (hi, w.1, max) {
+                    (Some(h), Some(wh), Some(m)) => Some(h + wh.saturating_mul(m)),
+                    _ => None,
+                };
+                pc = after;
+            }
+            // Backrefs, calls, conditionals, absent and atomic spans are
+            // not worth modelling here.
+            _ => return None,
+        }
+    }
+    Some((lo, hi))
+}
+
+/// Derive what needs the lead set, once it is known: the two-byte filter
+/// (which takes the literal slot when it is empty, or holds only a single
+/// byte at the match start -- which the pair refines) and the range form of
+/// the set.
+pub(crate) fn finish_lead(prog: &mut Program) {
+    prog.lead_ranges = prog.lead.and_then(|l| super::optimize::LeadRanges::of(&l.set));
+    let weak = match &prog.req_scan {
+        None => true,
+        Some(r) => {
+            r.bytes.len() == 1 && r.min_dist == 0 && r.max_dist == Some(0) && r.run_class.is_none() && !r.icase
+        }
+    };
+    if weak {
+        if let (Some(l), Some(p)) = (prog.lead, prog.lead_pair) {
+            prog.req_scan = Some(super::optimize::ReqScan::pair(l, p));
+        }
+    }
+}
+
+/// Collect the possible second bytes of a match starting at `pc`, when every
+/// path opens with an ASCII literal of two or more characters; `None` if any
+/// path does not.
+///
+/// Under IGNORECASE both cases are added, and a `k` in first position is
+/// refused: U+212A KELVIN SIGN folds to it and is three bytes long, which
+/// would put the second character at `pos + 3`.
+fn second_bytes(prog: &Program, mut pc: usize, mut cur: Options, set: &mut [u64; 4], fuel: &mut u32) -> Option<()> {
+    loop {
+        if *fuel == 0 {
+            return None;
+        }
+        *fuel -= 1;
+        match prog.insts.get(pc)? {
+            Inst::Nop | Inst::Save(_) | Inst::Keep | Inst::Assert(_) => pc += 1,
+            Inst::PushOptions(set_o, clear) => {
+                cur = cur.union(*set_o).difference(*clear);
+                pc += 1;
+            }
+            Inst::Split(a, b) => {
+                second_bytes(prog, *a as usize, cur, set, fuel)?;
+                return second_bytes(prog, *b as usize, cur, set, fuel);
+            }
+            Inst::Literal(v) if v.len() >= 2 && v[0] <= 0x7F && v[1] <= 0x7F => {
+                let (c0, c1) = (v[0] as u8, v[1] as u8);
+                let mut add = |b: u8| set[(b >> 6) as usize] |= 1u64 << (b & 63);
+                if cur.contains(Options::IGNORECASE) {
+                    if c0.eq_ignore_ascii_case(&b'k') || c1.eq_ignore_ascii_case(&b'k') {
+                        return None;
+                    }
+                    add(c1.to_ascii_lowercase());
+                    add(c1.to_ascii_uppercase());
+                } else {
+                    add(c1);
+                }
+                return Some(());
+            }
+            // One ASCII character, then a class (alone or as a repeat of at
+            // least one): the second byte is a member's first byte. Members
+            // below U+0080 come from the bitmap built under the options in
+            // force; any non-ASCII lead byte is admitted wholesale.
+            Inst::Char(c0) if *c0 <= 0x7F => {
+                let c0 = *c0 as u8;
+                if cur.contains(Options::IGNORECASE) && c0.eq_ignore_ascii_case(&b'k') {
+                    return None;
+                }
+                let class_pc = match prog.insts.get(pc + 1)? {
+                    Inst::Class { .. } => pc + 1,
+                    Inst::Repeat { body, min, .. } if *min >= 1 => match prog.insts.get(*body as usize)? {
+                        Inst::Class { .. } => *body as usize,
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                let plan = prog.class_plans.get(class_pc).copied().flatten()?;
+                if plan.options != cur {
+                    return None;
+                }
+                set[0] |= plan.ascii[0];
+                set[1] |= plan.ascii[1];
+                set[2] = u64::MAX;
+                set[3] = u64::MAX;
+                return Some(());
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Offset of the first `i` with `lead` admitting `hay[i]` and `pair`
+/// admitting `hay[i + 1]`, for `i < stop`.
+#[inline]
+fn scan_lead_pair(
+    hay: &[u8],
+    from: usize,
+    stop: usize,
+    lead: &Lead,
+    ranges: Option<&super::optimize::LeadRanges>,
+    pair: &[u64; 4],
+) -> Option<usize> {
+    let mut i = from;
+    while i < stop {
+        let off = scan_lead(&hay[i..stop], lead, ranges)?;
+        let p = i + off;
+        match hay.get(p + 1) {
+            Some(&b) if pair[(b >> 6) as usize] & (1u64 << (b & 63)) != 0 => return Some(p),
+            Some(_) => i = p + 1,
+            None => return None,
+        }
+    }
+    None
+}
+
+/// The literal a leading positive look-behind requires, if its whole body is
+/// one case-sensitive ASCII literal and nothing before it consumes input.
+fn behind_lit_of(prog: &Program, options: Options) -> Option<Vec<u8>> {
+    let mut cur = options;
+    let mut stack: Vec<Options> = Vec::new();
+    let mut pc = 0usize;
+    let mut fuel = 64;
+    while fuel > 0 {
+        fuel -= 1;
+        match prog.insts.get(pc)? {
+            Inst::Nop | Inst::Save(_) | Inst::Keep => pc += 1,
+            Inst::PushOptions(set, clear) => {
+                stack.push(cur);
+                cur = cur.union(*set).difference(*clear);
+                pc += 1;
+            }
+            Inst::PopOptions => {
+                cur = stack.pop()?;
+                pc += 1;
+            }
+            Inst::Look {
+                body,
+                after,
+                behind: true,
+                negative: false,
+            } => {
+                let (body, after) = (*body as usize, *after as usize);
+                // Exactly one instruction, then the body's closing jump.
+                if cur.contains(Options::IGNORECASE) || body + 2 != after {
+                    return None;
+                }
+                return match prog.insts.get(body)? {
+                    Inst::Char(c) if *c <= 0x7F => Some(alloc::vec![*c as u8]),
+                    Inst::Literal(v) if !v.is_empty() && v.iter().all(|c| *c <= 0x7F) => {
+                        Some(v.iter().map(|c| *c as u8).collect())
+                    }
+                    _ => None,
+                };
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The class of a repeat that opens every match, when skipping a failed
+/// attempt's class run is sound.
+///
+/// If an attempt at `p` fails and `hay[p..r]` is all in the class, no start in
+/// `p+1..=r` can match either: from `p` the repeat can absorb those bytes and
+/// reach every state a later start could. That needs the match's existence to
+/// depend only on where the repeat ends, so programs that read captures back
+/// (backrefs, calls, conditionals), observe attempts (callouts and verbs), or
+/// use the absent operator are refused.
+fn run_head_of(prog: &Program, options: Options) -> Option<(u16, Options)> {
+    if prog.insts.iter().any(|i| {
+        matches!(
+            i,
+            Inst::Backref(_) | Inst::Call(_) | Inst::Absent { .. } | Inst::Cond { .. } | Inst::Callout { .. }
+        )
+    }) {
+        return None;
+    }
+    let mut pc = 0usize;
+    let mut fuel = 64;
+    while fuel > 0 {
+        fuel -= 1;
+        match prog.insts.get(pc)? {
+            Inst::Nop | Inst::Save(_) | Inst::Keep | Inst::PushOptions(_, _) | Inst::PopOptions => pc += 1,
+            Inst::Repeat { body, max: None, .. } => {
+                let body = *body as usize;
+                return match prog.insts.get(body) {
+                    Some(Inst::Class { .. }) if prog.class_plans.get(body).copied().flatten().is_some() => {
+                        Some((body as u16, options))
+                    }
+                    _ => None,
+                };
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Does every match have to start at a line beginning?
@@ -1411,11 +1795,11 @@ impl<'a> Engine<'a> {
                 Inst::Save(s) => {
                     let s = *s as usize;
                     if s < self.captures.len() {
-                        self.captures[s] = Some(pos);
+                        self.captures.set(s, Some(pos));
                         if s % 2 == 1 {
                             let g = s / 2;
                             if prog.history_groups.get(g).copied().unwrap_or(false) {
-                                if let Some(st) = self.captures.get(s - 1).copied().flatten() {
+                                if let Some(st) = self.captures.get(s - 1) {
                                     self.hist.push((g, st, pos));
                                 }
                             }
@@ -1814,6 +2198,15 @@ impl<'a> Engine<'a> {
             }
             // The run stayed ASCII to the end of what the class admits.
             if p >= hay_end || hay[p] < 0x80 {
+                if class_pc == self.run_head && pos == self.attempt_start && p > pos {
+                    // `hay[pos..p]` is the whole opening run. Should this
+                    // attempt fail, no start up to `p` can match. Only the
+                    // absent operator narrows `hay_end`, and a run-head
+                    // program has none, so below the end `hay[p]` is an
+                    // ASCII non-member (the test above): resume past it.
+                    debug_assert_eq!(hay_end, self.hay.len());
+                    self.skip_to = Some(if p < self.hay.len() { p + 1 } else { p });
+                }
                 if c < min {
                     return Ok(None);
                 }
@@ -2127,89 +2520,6 @@ impl<'a> Engine<'a> {
     ///
     /// `None` means "cannot tell", and the caller must then scan. `Some((min,
     /// None))` means unbounded above.
-    fn width_range(&self, start: usize, end: usize, fuel: &mut u32) -> Option<(u32, Option<u32>)> {
-        let mut lo = 0u32;
-        let mut hi = Some(0u32);
-        let mut pc = start;
-        while pc < end {
-            if *fuel == 0 {
-                return None;
-            }
-            *fuel -= 1;
-            match self.prog.insts.get(pc)? {
-                Inst::Nop
-                | Inst::Save(_)
-                | Inst::Keep
-                | Inst::Assert(_)
-                | Inst::PushOptions(_, _)
-                | Inst::PopOptions
-                | Inst::Callout { .. } => pc += 1,
-                Inst::Char(_)
-                | Inst::Class { .. }
-                | Inst::Any { .. }
-                | Inst::SuperAny
-                | Inst::GeneralNewline
-                | Inst::TextSegment => {
-                    lo += 1;
-                    hi = hi.map(|h| h + 1);
-                    pc += 1;
-                }
-                Inst::Literal(v) => {
-                    let n = v.len() as u32;
-                    lo += n;
-                    hi = hi.map(|h| h + n);
-                    pc += 1;
-                }
-                Inst::Look { after, .. } => pc = *after as usize,
-                Inst::Jump(j) => {
-                    let j = *j as usize;
-                    // Only follow a forward jump; a backward one is a loop we
-                    // are not going to reason about.
-                    if j <= pc {
-                        return None;
-                    }
-                    pc = j;
-                }
-                Inst::Split(a, b) => {
-                    let (a, b) = (*a as usize, *b as usize);
-                    let wa = self.width_range(a, end, fuel)?;
-                    let wb = self.width_range(b, end, fuel)?;
-                    let alt_hi = match (wa.1, wb.1) {
-                        (Some(x), Some(y)) => Some(x.max(y)),
-                        _ => None,
-                    };
-                    lo += wa.0.min(wb.0);
-                    hi = match (hi, alt_hi) {
-                        (Some(h), Some(x)) => Some(h + x),
-                        _ => None,
-                    };
-                    return Some((lo, hi));
-                }
-                Inst::Repeat {
-                    body,
-                    after,
-                    min,
-                    max,
-                    ..
-                } => {
-                    let (body, after) = (*body as usize, *after as usize);
-                    let (min, max) = (*min, *max);
-                    let w = self.width_range(body, after, fuel)?;
-                    lo += w.0.saturating_mul(min);
-                    hi = match (hi, w.1, max) {
-                        (Some(h), Some(wh), Some(m)) => Some(h + wh.saturating_mul(m)),
-                        _ => None,
-                    };
-                    pc = after;
-                }
-                // Backrefs, calls, conditionals, absent and atomic spans are
-                // not worth modelling here.
-                _ => return None,
-            }
-        }
-        Some((lo, hi))
-    }
-
     fn look(
         &mut self,
         body: usize,
@@ -2217,6 +2527,20 @@ impl<'a> Engine<'a> {
         behind: bool,
         pos: usize,
     ) -> Result<bool, Error> {
+        // A look-behind whose whole body is one case-sensitive ASCII literal
+        // (then its closing jump) holds exactly when those bytes end at
+        // `pos`: one compare instead of a backward walk and a VM run. Only
+        // in self-synchronizing encodings, where an ASCII byte is always a
+        // whole character.
+        if behind && body + 2 == after && !self.opt().contains(Options::IGNORECASE) {
+            let lit: Option<&[u8]> = match self.prog.insts.get(body) {
+                Some(Inst::Literal(_)) => self.prog.literal_bytes.get(body).and_then(|l| l.as_deref()),
+                _ => None,
+            };
+            if let Some(lit) = lit {
+                return Ok(pos >= self.hay_start + lit.len() && &self.hay[pos - lit.len()..pos] == lit);
+            }
+        }
         let cap = if self.writes_caps {
             super::count::tick_cap_clone();
             Some((self.captures.clone(), self.hist.len()))
@@ -2228,10 +2552,12 @@ impl<'a> Engine<'a> {
             // body's width range can end at `pos`. Without this the scan walks
             // back to offset 0 at every position, which is O(n^2) across a
             // search: `(?<=status=)\d+` over 32 KB took ~11 s.
-            let mut fuel = 512u32;
-            let (min_w, max_w) = match self.width_range(body, after, &mut fuel) {
-                Some((lo, hi)) => (lo, hi),
-                None => (0, None),
+            let (min_w, max_w) = match self.prog.behind_widths.get(body) {
+                Some(&w) => w,
+                None => {
+                    let mut fuel = 512u32;
+                    width_range(self.prog, body, after, &mut fuel).unwrap_or((0, None))
+                }
             };
             let mut p = pos;
             let mut back = 0u32;
@@ -2372,8 +2698,8 @@ impl<'a> Engine<'a> {
     fn group_span(&self, n: usize) -> Option<(usize, usize)> {
         let i = n * 2;
         match (
-            self.captures.get(i).copied().flatten(),
-            self.captures.get(i + 1).copied().flatten(),
+            self.captures.get(i),
+            self.captures.get(i + 1),
         ) {
             (Some(a), Some(b)) if a <= b && b <= self.hay.len() => Some((a, b)),
             _ => None,
@@ -2495,8 +2821,8 @@ impl<'a> Engine<'a> {
         let recursive = call_pc > open && call_pc < close;
         let saved = if recursive {
             Some((
-                self.captures.get(idx * 2).copied().flatten(),
-                self.captures.get(idx * 2 + 1).copied().flatten(),
+                self.captures.get(idx * 2),
+                self.captures.get(idx * 2 + 1),
             ))
         } else {
             None
@@ -2504,12 +2830,8 @@ impl<'a> Engine<'a> {
         let r = self.run_until(open, close + 1, pos)?;
         if r.is_some() {
             if let Some((a, b)) = saved {
-                if let Some(slot) = self.captures.get_mut(idx * 2) {
-                    *slot = a;
-                }
-                if let Some(slot) = self.captures.get_mut(idx * 2 + 1) {
-                    *slot = b;
-                }
+                self.captures.set(idx * 2, a);
+                self.captures.set(idx * 2 + 1, b);
             }
         }
         Ok(r)
@@ -2803,39 +3125,33 @@ impl<'a> Engine<'a> {
     fn to_region(&self) -> Region {
         super::count::tick_lit_clone();
         let n = self.prog.capture_count;
-        let mut r = Region::with_names(n, self.prog.has_named);
-        if n == 1 {
-            // Whole match only: no per-group loop, no name lookup.
-            let a = self.captures.first().copied().flatten();
-            let b = self.captures.get(1).copied().flatten();
-            r.captures[0] = match (a, b) {
+        let caps = &self.captures;
+        // One exact-size allocation, each slot written once (rather than a
+        // vector of `None`s overwritten slot by slot).
+        let captures: Vec<Option<Range<usize>>> = (0..n)
+            .map(|i| match (caps.get(i * 2), caps.get(i * 2 + 1)) {
                 (Some(a), Some(b)) if a <= b => Some(a..b),
                 _ => None,
-            };
-            r.history = self.build_history();
-            return r;
+            })
+            .collect();
+        let names = if self.prog.has_named {
+            (0..n).map(|i| self.prog.names.get(i).cloned().flatten()).collect()
+        } else {
+            Vec::new()
+        };
+        Region {
+            captures,
+            names,
+            history: self.build_history(),
         }
-        for i in 0..n {
-            let a = self.captures.get(i * 2).copied().flatten();
-            let b = self.captures.get(i * 2 + 1).copied().flatten();
-            r.captures[i] = match (a, b) {
-                (Some(a), Some(b)) if a <= b => Some(a..b),
-                _ => None,
-            };
-            if self.prog.has_named {
-                r.names[i] = self.prog.names.get(i).cloned().flatten();
-            }
-        }
-        r.history = self.build_history();
-        r
     }
 
     fn build_history(&self) -> Option<CaptureTree> {
         if self.hist.is_empty() {
             return None;
         }
-        let a = self.captures.first().copied().flatten()?;
-        let b = self.captures.get(1).copied().flatten()?;
+        let a = self.captures.get(0)?;
+        let b = self.captures.get(1)?;
         let mut root = CaptureTree {
             group: 0,
             range: a..b,

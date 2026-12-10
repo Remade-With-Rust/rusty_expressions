@@ -1,0 +1,8 @@
+[package]
+name = "ir-fuel-host"
+version = "0.0.0"
+edition = "2021"
+publish = false
+[dependencies]
+wasmtime = { version = "48", default-features = false, features = ["cranelift", "runtime"] }
+[workspace]
