@@ -22,7 +22,7 @@ FREE RAG Converter Online -- <a href="https://RAGconverter.com">RAGconverter.com
 > corpus and on **over 5 million differential cases** run against live
 > `libonig`, plus **~380 000 property and C-ABI fuzz checks** — and **~3x
 > faster than libonig on search**, winning all 23 cases in the benchmark
-> suite. The twelve known differences are
+> suite. The known differences are
 > [written down](#known-differences-from-libonig), not rounded off.
 
 Part of **[Remade With Rust](https://github.com/Remade-With-Rust)** by
@@ -192,7 +192,7 @@ itself gates in its own bugs.
 |---|---|---|
 | Harvested Oniguruma corpus | 50 vectors, match **and capture** offsets | **50/50**, and it flags any fixture that disagrees with libonig |
 | Prefilter differential | 25 600 generated pattern × haystack pairs; every skip cross-checked against an unfiltered scan | **0** |
-| Constructs differential | 21 500 pairs over atomic / look-around / absent / conditional / subexp-call | **0** |
+| Constructs differential | 49 500 pairs over atomic / look-around / absent / conditional / subexp-call, comparing the match and every group | **0** |
 | Context audit | 30 092 checks over 6 encodings, 6 option sets, 7 syntax dialects, user properties, capture spill, non-zero search starts | **0** |
 | API property fuzz | ~100 000 checks over `MatchParam` limits, `RegSet`, `scan`, `search_range_param` | **0** |
 | C ABI fuzz | 200 000 compiles and 280 000 searches through `onig_new`/`onig_search`/`onig_match` with null pointers, reversed spans, offsets past the end, and regions reused and double-freed | **0** |
@@ -232,8 +232,16 @@ EUC-JP as one two-byte character, but its literal byte-scan finds the `61` and
 its `left_adjust_char_head` accepts that offset as a character head, so a bare
 `a` matches there. We do not reproduce it — which patterns take that path
 depends on libonig'''s internal optimiser, and reporting a match that begins
-mid-character is the worse of the two answers. On well-formed input the two
-agree everywhere.
+mid-character is the worse of the two answers.
+
+Two look-behind cases also differ, where libonig disagrees with itself:
+
+- A look-behind ending in a bare `\R` accepts only `\r\n` there: libonig
+  finds nothing for `(?<=\R)b` on `"\nb"`, yet finds `(?<=\R.?)b`. We match
+  both.
+- At the very start of the text, `\b` fails inside a variable-length
+  look-behind: libonig finds `(?<=\b)b` on `"b"` but not `(?<=\b.?)b`. We
+  match both.
 
 ## Safety and limits
 

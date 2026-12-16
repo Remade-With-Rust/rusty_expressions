@@ -835,3 +835,64 @@ fn reqlit_run_anchor_respects_prefix() {
         assert_eq!(got, brute, "search vs find_at for {pat:?} on {hay:?}");
     }
 }
+
+/// A group's span, `None` when it is unset.
+type Span = Option<(usize, usize)>;
+
+fn spans(pat: &str, hay: &str) -> Option<Vec<Span>> {
+    let re = Regex::new_str(pat, Options::NONE, Syntax::ONIGURUMA).unwrap();
+    let m = re.search(hay.as_bytes()).unwrap()?;
+    Some(m.captures.iter().map(|c| c.as_ref().map(|r| (r.start, r.end))).collect())
+}
+
+/// Issue #9: a look-behind must try every way its body can match until one
+/// ends at the current position. Expected values are libonig's.
+#[test]
+fn lookbehind_backtracks_to_the_current_position() {
+    let cases: &[(&str, &str, Span)] = &[
+        (r"(?<=a.?)x", "abx", Some((2, 3))),
+        (r"(?<=a.?)x", "ax", Some((1, 2))),
+        (r"(?<=a.?)x", "bx", None),
+        (r"(?<=ab?)x", "ax", Some((1, 2))),
+        (r"(?<=ax?)x", "ax", Some((1, 2))),
+        (r"(?<=a.+)x", "abx", Some((2, 3))),
+        (r"(?<=a.+)x", "ax", None),
+        (r"(?<=a.*)x", "abbbx", Some((4, 5))),
+        (r"(?<=a.{1,2})x", "axx", Some((2, 3))),
+        (r"(?<=a.??)x", "abx", Some((2, 3))),
+        (r"(?<=abx|ab)x", "abx", Some((2, 3))),
+        (r"(?<=a(?>.?))x", "ax", Some((1, 2))),
+        // Negative: these used to report matches that do not exist.
+        (r"(?<!a.?)x", "ax", None),
+        (r"(?<!a.*)x", "abbx", None),
+        (r"(?<!a.?)x", "bbx", Some((2, 3))),
+        // Anchors in the body still see the text after the position.
+        (r"(?<=a$)", "ab", None),
+        (r"(?<=a\b)b", "ab", None),
+        (r"(?<=a.?\b)=", "ab=", Some((2, 3))),
+        // Elements wider than one character.
+        (r"(?<=a\X)b", "a\u{301}\u{301}b", Some((5, 6))),
+        (r"(?<=a\X)b", "ae\u{301}\u{301}b", Some((6, 7))),
+        (r"(?<=a\R?)b", "a\r\nb", Some((3, 4))),
+    ];
+    for (pat, hay, want) in cases {
+        assert_eq!(spans(pat, hay).map(|g| g[0].unwrap()), *want, "{pat} on {hay:?}");
+    }
+}
+
+/// A long body must not exhaust the retry budget on the way to its end.
+#[test]
+fn lookbehind_over_long_text() {
+    let hay = "ab".repeat(4000) + "y";
+    assert_eq!(spans(r"(?<=a.*)y", &hay), Some(vec![Some((8000, 8001))]));
+}
+
+#[test]
+fn lookaround_keeps_its_captures() {
+    assert_eq!(spans(r"(?=(a))\1", "ba"), Some(vec![Some((1, 2)), Some((1, 2))]));
+    assert_eq!(spans(r"(?<=(a.?))x", "abx"), Some(vec![Some((2, 3)), Some((0, 2))]));
+    assert_eq!(spans(r"(?<=(a).*)\1", "aba"), Some(vec![Some((2, 3)), Some((0, 1))]));
+    // A negated look-around, or a branch that fails later, leaves nothing.
+    assert_eq!(spans(r"(?!(a))(\w)", "ab"), Some(vec![Some((1, 2)), None, Some((1, 2))]));
+    assert_eq!(spans(r"(?:(?=(a))ab|a)", "ac"), Some(vec![Some((0, 1)), None]));
+}

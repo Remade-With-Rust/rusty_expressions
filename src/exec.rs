@@ -1025,11 +1025,21 @@ fn width_range(prog: &Program, start: usize, end: usize, fuel: &mut u32) -> Opti
             Inst::Char(_)
             | Inst::Class { .. }
             | Inst::Any { .. }
-            | Inst::SuperAny
-            | Inst::GeneralNewline
-            | Inst::TextSegment => {
+            | Inst::SuperAny => {
                 lo += 1;
                 hi = hi.map(|h| h + 1);
+                pc += 1;
+            }
+            // `\r\n` is one `\R` of two characters.
+            Inst::GeneralNewline => {
+                lo += 1;
+                hi = hi.map(|h| h + 2);
+                pc += 1;
+            }
+            // A grapheme cluster is any number of characters.
+            Inst::TextSegment => {
+                lo += 1;
+                hi = None;
                 pc += 1;
             }
             Inst::Literal(v) => {
@@ -1851,7 +1861,7 @@ impl<'a> Engine<'a> {
                 } => {
                     let (body, after) = (*body as usize, *after as usize);
                     let (behind, negative) = (*behind, *negative);
-                    let ok = self.look(body, after, behind, pos)?;
+                    let ok = self.look(body, after, behind, negative, pos)?;
                     if ok == negative {
                         return Ok(None);
                     }
@@ -2550,6 +2560,7 @@ impl<'a> Engine<'a> {
         body: usize,
         after: usize,
         behind: bool,
+        negative: bool,
         pos: usize,
     ) -> Result<bool, Error> {
         // A look-behind whose whole body is one case-sensitive ASCII literal
@@ -2622,9 +2633,13 @@ impl<'a> Engine<'a> {
             (self.behind_pc, self.hay_end) = outer;
             r
         };
+        // Groups set inside a look-around that holds stay set, as in
+        // Oniguruma: `(?=(a))\1`. A failed or negated one leaves no trace.
         if let Some((cap, hlen)) = cap {
-            self.captures = cap;
-            self.hist.truncate(hlen);
+            if negative || !r {
+                self.captures = cap;
+                self.hist.truncate(hlen);
+            }
         }
         Ok(r)
     }
@@ -2890,7 +2905,7 @@ impl<'a> Engine<'a> {
             }
             Cond::Look { body, after } => {
                 let (body, after) = (*body as usize, *after as usize);
-                self.look(body, after, false, pos)
+                self.look(body, after, false, false, pos)
             }
             // Replaced by Cond::Look at compile time.
             Cond::Expr(_) => Ok(false),
