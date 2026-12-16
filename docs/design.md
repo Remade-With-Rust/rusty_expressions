@@ -520,6 +520,34 @@ attempt with ~5 VM steps: the VM's per-step overhead (`run_stop`
 recursion, retry and depth checks), not the scan. B is dominated by per-call
 cost; the next lever is an API that reuses one `Region` across matches.
 
+### Phase 7 -- Look-behind fix and engine entry (2026-12-16)
+
+Same instrument as Phase 6, starting from the issue #9 fix (A 43_220_315,
+B 17_237_930). Cumulative, in landing order:
+
+| Change | A | B |
+|---|---:|---:|
+| ASCII word test before the encoding tables | -574_566 | -836_652 |
+| repeat facts by reference | -386_792 | -63_150 |
+| retry and depth counters inlined | -293_757 | -42_000 |
+| greedy run that ends the pattern returns directly | -278_786 | -20_400 |
+| first candidate found before building an `Engine` | +252_591 | -1_231_109 |
+| **Total** | **-3.0%** | **-12.7%** |
+
+**Refuted, with numbers** (each alone):
+
+- A small `Copy` error type inside the VM instead of `Error`: A +620_156 /
+  B +273_364.
+- Building the `Engine` lazily inside the search loop: A +725_220 /
+  B -402_748. Filtering before the loop gets more and costs less.
+- The same early filter for lead-only programs: A +450_380 / B +291_000.
+- Boxing `longest_caps`: A +3_163 / B -11_700. `#[inline]` on `run_stop`:
+  no change at all; LLVM already did it.
+
+**Gate change.** `constructs_diff` now compares every capture group. It
+compared only the match position, which hid that groups set inside any
+look-around were being discarded.
+
 ## 5. Design decisions (locked for v0.4 / Phase 0)
 
 ### Feature-gated module, not a new workspace crate (yet)

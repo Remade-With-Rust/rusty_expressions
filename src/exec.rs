@@ -229,19 +229,6 @@ pub fn search(
     let mut best: Option<Region> = None;
     let whole = options.contains(Options::MATCH_WHOLE_STRING);
     let lead = prog.lead;
-    let mut eng = Engine::new(prog, hay, enc, options, param, user_props, start);
-    // The opening class run, for resuming past a failed attempt's run. The
-    // engine reports it through `skip_to`, which `(*SKIP)` also uses: a
-    // program with a run head has no verbs, so the two never meet.
-    if let Some((cpc, built)) = prog.run_head {
-        if built == options && !whole && enc.self_sync() {
-            eng.run_head = cpc as usize;
-        }
-    }
-    eng.bol_guaranteed = prog.anchored_bol
-        && !options.contains(Options::NOTBOL)
-        && !whole
-        && enc.self_sync();
     // `pos == end` is a legal start position, so a scan looking for candidate
     // STARTS must be able to reach it -- bounding at `end` made every filter
     // stop one position early. A match may also run past `end`, so anything
@@ -275,6 +262,48 @@ pub fn search(
     } else {
         None
     };
+
+    // Settle the first candidate before building an engine: most searches
+    // over short text have none, and then need no engine at all. The loop
+    // below picks up from here (`pos`, `req_q`) without rescanning. Lead-only
+    // programs are left out: they nearly always have a candidate, and the
+    // extra scan cost more than it saved.
+    if let (Some(rl), None) = (req, bol_lit) {
+        if let Some((ref l, ref second)) = rl.pair {
+            match scan_lead_pair(hay, pos, scan_end, l, prog.lead_ranges.as_ref(), second) {
+                Some(n) => pos = n,
+                None => return Ok(None),
+            }
+        } else {
+            let from = pos.saturating_add_signed(rl.min_dist);
+            if from > lit_end {
+                return Ok(None);
+            }
+            let tail = &hay[from..lit_end];
+            let found = if rl.icase {
+                super::optimize::find_bytes_icase(tail, &rl.bytes)
+            } else {
+                super::optimize::find_bytes(tail, &rl.bytes)
+            };
+            match found {
+                Some(off) => req_q = Some(from + off),
+                None => return Ok(None),
+            }
+        }
+    }
+    let mut eng = Engine::new(prog, hay, enc, options, param, user_props, start);
+    // The opening class run, for resuming past a failed attempt's run. The
+    // engine reports it through `skip_to`, which `(*SKIP)` also uses: a
+    // program with a run head has no verbs, so the two never meet.
+    if let Some((cpc, built)) = prog.run_head {
+        if built == options && !whole && enc.self_sync() {
+            eng.run_head = cpc as usize;
+        }
+    }
+    eng.bol_guaranteed = prog.anchored_bol
+        && !options.contains(Options::NOTBOL)
+        && !whole
+        && enc.self_sync();
 
     'outer: while pos <= end {
         super::count::tick_search_pos();
@@ -1604,6 +1633,14 @@ fn fold_eq(a: u32, b: u32, ascii_only: bool) -> bool {
 // The VM
 // ---------------------------------------------------------------------------
 
+/// Builds a limit error out of line, so the counters that check for one can
+/// be inlined into every repeat.
+#[cold]
+#[inline(never)]
+fn limit_hit(kind: ErrorKind, msg: &str) -> Error {
+    Error::kind_msg(kind, msg)
+}
+
 impl<'a> Engine<'a> {
     fn opt(&self) -> Options {
         self.options
@@ -1613,6 +1650,7 @@ impl<'a> Engine<'a> {
         self.bump_retry_n(1)
     }
 
+    #[inline]
     fn bump_retry_n(&mut self, n: u64) -> Result<(), Error> {
         if n == 0 {
             return Ok(());
@@ -1622,18 +1660,12 @@ impl<'a> Engine<'a> {
         self.retry_search = self.retry_search.saturating_add(n);
         if self.param.retry_limit_in_match != 0 && self.retry_match > self.param.retry_limit_in_match
         {
-            return Err(Error::kind_msg(
-                ErrorKind::RetryLimitMatch,
-                "retry limit in match",
-            ));
+            return Err(limit_hit(ErrorKind::RetryLimitMatch, "retry limit in match"));
         }
         if self.param.retry_limit_in_search != 0
             && self.retry_search > self.param.retry_limit_in_search
         {
-            return Err(Error::kind_msg(
-                ErrorKind::RetryLimitSearch,
-                "retry limit in search",
-            ));
+            return Err(limit_hit(ErrorKind::RetryLimitSearch, "retry limit in search"));
         }
         Ok(())
     }
@@ -1641,12 +1673,10 @@ impl<'a> Engine<'a> {
     /// Bound an outstanding repetition trail with the documented match-stack
     /// limit. A push/pop counter around one body iteration cannot do this job:
     /// it never reflects how many iterations are still outstanding.
+    #[inline]
     fn check_repeat_depth(&self, depth: usize) -> Result<(), Error> {
         if self.param.stack_limit != 0 && depth as u64 > u64::from(self.param.stack_limit) {
-            return Err(Error::kind_msg(
-                ErrorKind::MatchStackLimit,
-                "match stack limit",
-            ));
+            return Err(limit_hit(ErrorKind::MatchStackLimit, "match stack limit"));
         }
         Ok(())
     }
@@ -2046,12 +2076,11 @@ impl<'a> Engine<'a> {
         pos: usize,
         stop: Option<usize>,
     ) -> Result<Option<usize>, Error> {
-        let shape = self
-            .prog
-            .repeat_shapes
-            .get(body)
-            .copied()
-            .unwrap_or_default();
+        let prog: &'a Program = self.prog;
+        let shape = match prog.repeat_shapes.get(body) {
+            Some(s) => s,
+            None => return Ok(None),
+        };
         let writes = shape.writes_caps;
         if !writes && !possessive {
             match shape.simple {
@@ -2183,12 +2212,15 @@ impl<'a> Engine<'a> {
             Some(Inst::Class { class }) => class,
             _ => return Ok(None),
         };
-        let plan = prog.class_plans.get(class_pc).copied().flatten();
+        let plan = prog.class_plans.get(class_pc).and_then(|p| p.as_ref());
         let cap = max.unwrap_or(u32::MAX);
         let plan_ok = self.plans_ok
             && self.ascii_fast
             && plan.map(|pl| pl.options == self.options).unwrap_or(false);
-        let shape = prog.repeat_shapes.get(class_pc).copied().unwrap_or_default();
+        let shape = match prog.repeat_shapes.get(class_pc) {
+            Some(s) => s,
+            None => return Ok(None),
+        };
         let only_max = greedy && shape.follow_disjoint;
         let follow = if greedy && !shape.follow_disjoint {
             shape.follow_byte
@@ -2237,6 +2269,12 @@ impl<'a> Engine<'a> {
                 }
                 self.bump_retry_n(u64::from(c))?;
                 self.check_repeat_depth(c as usize)?;
+                // Nothing follows: the longest run is the match. Recursing
+                // only to read `Match` cost a VM frame per match.
+                let ends_here = matches!(prog.insts.get(after), Some(Inst::Match));
+                if ends_here && greedy && stop.is_none() && !self.longest {
+                    return Ok(Some(pos + c as usize));
+                }
                 if only_max {
                     // Every shorter length would put a class member where the
                     // following character must go.
@@ -2300,7 +2338,7 @@ impl<'a> Engine<'a> {
         let mut p = pos;
         let mut c = 0u32;
         while c < cap {
-            match self.consume_class(p, class, plan)? {
+            match self.consume_class(p, class, plan.copied())? {
                 Some(n) if n != p => {
                     p = n;
                     c += 1;

@@ -99,7 +99,7 @@ on the machine available the null arm's spread was 55 %, far outside the 1 %
 this table is held to, and a timing inside that noise would be a guess.
 0.2.6 is measured instead with an instrument that has no noise at all.
 
-### Instruction counts — 0.2.6 executes 38 % fewer instructions
+### Instruction counts — 40 % fewer instructions since 0.2.5
 
 [`tools/ir-fuel`](https://github.com/Remade-With-Rust/rusty_expressions/blob/main/tools/ir-fuel/measure.sh) runs the same patterns compiled to
 **wasm32** under wasmtime with fuel metering, which counts every executed wasm
@@ -110,10 +110,13 @@ the work is the same and only the instructions spent on it changed. This
 counts instructions, not time: it says nothing about caches or branch
 prediction, and no speed-up is claimed from it.
 
-| workload | 0.2.5 | 0.2.6 | change |
-|---|---:|---:|---:|
-| **A**: prose + logs (16 KB each), find-all over the 19 patterns below | 70 312 394 | 43 478 684 | **−38.2 %** |
-| **B**: 600 short markdown/code lines × 11 highlighter patterns | 25 379 539 | 17 113 214 | **−32.6 %** |
+| workload | 0.2.5 | 0.2.6 | 0.2.7 | since 0.2.5 |
+|---|---:|---:|---:|---:|
+| **A**: prose + logs (16 KB each), find-all over the 19 patterns below | 70 312 394 | 43 478 684 | 41 939 005 | **−40.4 %** |
+| **B**: 600 short markdown/code lines × 11 highlighter patterns | 25 379 539 | 17 113 214 | 15 044 619 | **−40.7 %** |
+
+0.2.7 mostly helps short searches that find nothing: they no longer build a
+matching engine at all. Per pattern, as measured for 0.2.6:
 
 | pattern (workload A) | 0.2.5 | 0.2.6 | ratio |
 |---|---:|---:|---:|
@@ -140,9 +143,9 @@ prediction, and no speed-up is claimed from it.
 `\w+` is the one case that got slightly worse: every attempt there succeeds,
 so it pays for the new checks and benefits from none of the skips. Across
 workload B the largest drops are `\b(?:let|fn|use|mut)\b` (0.43) and
-`(?i)todo|fixme` (0.40). The full campaign — sixteen changes, each measured on
-its own, and the ideas that were measured and rejected — is recorded in
-[`docs/design.md`](https://github.com/Remade-With-Rust/rusty_expressions/blob/main/docs/design.md) (Phase 6).
+`(?i)todo|fixme` (0.40). Every change, measured on its own,
+and the ideas that were measured and rejected are recorded in
+[`docs/design.md`](https://github.com/Remade-With-Rust/rusty_expressions/blob/main/docs/design.md) (Phases 6 and 7).
 
 ### How
 
