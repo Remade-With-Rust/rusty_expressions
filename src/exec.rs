@@ -229,19 +229,6 @@ pub fn search(
     let mut best: Option<Region> = None;
     let whole = options.contains(Options::MATCH_WHOLE_STRING);
     let lead = prog.lead;
-    let mut eng = Engine::new(prog, hay, enc, options, param, user_props, start);
-    // The opening class run, for resuming past a failed attempt's run. The
-    // engine reports it through `skip_to`, which `(*SKIP)` also uses: a
-    // program with a run head has no verbs, so the two never meet.
-    if let Some((cpc, built)) = prog.run_head {
-        if built == options && !whole && enc.self_sync() {
-            eng.run_head = cpc as usize;
-        }
-    }
-    eng.bol_guaranteed = prog.anchored_bol
-        && !options.contains(Options::NOTBOL)
-        && !whole
-        && enc.self_sync();
     // `pos == end` is a legal start position, so a scan looking for candidate
     // STARTS must be able to reach it -- bounding at `end` made every filter
     // stop one position early. A match may also run past `end`, so anything
@@ -275,6 +262,48 @@ pub fn search(
     } else {
         None
     };
+
+    // Settle the first candidate before building an engine: most searches
+    // over short text have none, and then need no engine at all. The loop
+    // below picks up from here (`pos`, `req_q`) without rescanning. Lead-only
+    // programs are left out: they nearly always have a candidate, and the
+    // extra scan cost more than it saved.
+    if let (Some(rl), None) = (req, bol_lit) {
+        if let Some((ref l, ref second)) = rl.pair {
+            match scan_lead_pair(hay, pos, scan_end, l, prog.lead_ranges.as_ref(), second) {
+                Some(n) => pos = n,
+                None => return Ok(None),
+            }
+        } else {
+            let from = pos.saturating_add_signed(rl.min_dist);
+            if from > lit_end {
+                return Ok(None);
+            }
+            let tail = &hay[from..lit_end];
+            let found = if rl.icase {
+                super::optimize::find_bytes_icase(tail, &rl.bytes)
+            } else {
+                super::optimize::find_bytes(tail, &rl.bytes)
+            };
+            match found {
+                Some(off) => req_q = Some(from + off),
+                None => return Ok(None),
+            }
+        }
+    }
+    let mut eng = Engine::new(prog, hay, enc, options, param, user_props, start);
+    // The opening class run, for resuming past a failed attempt's run. The
+    // engine reports it through `skip_to`, which `(*SKIP)` also uses: a
+    // program with a run head has no verbs, so the two never meet.
+    if let Some((cpc, built)) = prog.run_head {
+        if built == options && !whole && enc.self_sync() {
+            eng.run_head = cpc as usize;
+        }
+    }
+    eng.bol_guaranteed = prog.anchored_bol
+        && !options.contains(Options::NOTBOL)
+        && !whole
+        && enc.self_sync();
 
     'outer: while pos <= end {
         super::count::tick_search_pos();
