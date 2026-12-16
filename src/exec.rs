@@ -2046,12 +2046,11 @@ impl<'a> Engine<'a> {
         pos: usize,
         stop: Option<usize>,
     ) -> Result<Option<usize>, Error> {
-        let shape = self
-            .prog
-            .repeat_shapes
-            .get(body)
-            .copied()
-            .unwrap_or_default();
+        let prog: &'a Program = self.prog;
+        let shape = match prog.repeat_shapes.get(body) {
+            Some(s) => s,
+            None => return Ok(None),
+        };
         let writes = shape.writes_caps;
         if !writes && !possessive {
             match shape.simple {
@@ -2183,12 +2182,15 @@ impl<'a> Engine<'a> {
             Some(Inst::Class { class }) => class,
             _ => return Ok(None),
         };
-        let plan = prog.class_plans.get(class_pc).copied().flatten();
+        let plan = prog.class_plans.get(class_pc).and_then(|p| p.as_ref());
         let cap = max.unwrap_or(u32::MAX);
         let plan_ok = self.plans_ok
             && self.ascii_fast
             && plan.map(|pl| pl.options == self.options).unwrap_or(false);
-        let shape = prog.repeat_shapes.get(class_pc).copied().unwrap_or_default();
+        let shape = match prog.repeat_shapes.get(class_pc) {
+            Some(s) => s,
+            None => return Ok(None),
+        };
         let only_max = greedy && shape.follow_disjoint;
         let follow = if greedy && !shape.follow_disjoint {
             shape.follow_byte
@@ -2300,7 +2302,7 @@ impl<'a> Engine<'a> {
         let mut p = pos;
         let mut c = 0u32;
         while c < cap {
-            match self.consume_class(p, class, plan)? {
+            match self.consume_class(p, class, plan.copied())? {
                 Some(n) if n != p => {
                     p = n;
                     c += 1;
