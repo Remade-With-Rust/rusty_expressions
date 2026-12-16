@@ -133,6 +133,11 @@ pub fn is_word(enc: Encoding, opt: Options, cp: u32) -> bool {
     if opt.contains(Options::WORD_IS_ASCII) || opt.contains(Options::POSIX_IS_ASCII) {
         return is_ascii_word(cp);
     }
+    // `\b` asks this twice per position, nearly always about ASCII, where
+    // every Unicode encoding agrees.
+    if cp < 0x80 && enc.is_unicode() {
+        return is_ascii_word(cp);
+    }
     if let Some(hit) = enc_class(enc, cp, super::enc_ctype::WORD) {
         return hit;
     }
