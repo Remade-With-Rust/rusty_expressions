@@ -28,6 +28,21 @@ const PATS: &[&str] = &[
     // look-ahead / behind with quantifiers inside
     r"\w+(?=\d+)", r"(?<=\d+)[a-z]", r"a(?!\d+)", r"(?<!a+)b",
     r"(?=\w+=)\w+", r"\d+(?= )", r"(?<=[a-z]+)\d",
+    // look-behind bodies with more than one way to match, where the first way
+    // may not end at the current position (issue #9)
+    r"(?<=a.?)b", r"(?<=a.*)b", r"(?<=a.+)b", r"(?<=a.{1,2})b", r"(?<=a.??)b",
+    r"(?<=a.+?)b", r"(?<=ab?)b", r"(?<=a\w?)b", r"(?<=a\w*)=", r"(?<=abb|ab)b",
+    r"(?<=ab|abb)b", r"(?<=a(?:bb|b)?)b", r"(?<=(?:ab|a)+)b", r"(?<=a.?)", r"(?<=a.*)",
+    r"(?<!a.?)b", r"(?<!a.*)b", r"(?<!a.??)b", r"(?<!abb|ab)b", r"(?<!a\w*)=",
+    r"(?<=a(?>.?))b", r"(?<=a.?+)b", r"(?<=a(?>bb|b))b", r"(?<=a.?)\w+", r"(?<=(a.?))b",
+    r"(?<=^a.?)b", r"(?<=\ba.?)b", r"(?<=a.?\b)=", r"(?<=a\b.?)b", r"(?<=a$)", r"(?<=a\b)b",
+    r"(?<=a\B.?)b", r"(?<=a.?)(?<=b.?)b", r"(?<=(?<=a.?)b.?)b", r"(?<=(?<!a.?)b.?)b",
+    r"(?i)(?<=a.?)b", r"(?<=\w.*)=", r"(?<=[a-c]+b)b", r"(?<=a[^=]*)b", r"(?<=a.?)$",
+    r"(?<=(a)|(b.?))c", r"(?<=(a).*)\1", r"(?<=(a.??)(b?))b", r"(?<=a\X?)b", r"(?<=\R.?)b",
+    // groups set inside a look-around that holds stay set
+    r"(?=(a))\1", r"(?=(a.?))a\1", r"(?=(a)|(b))\w", r"(?=(a+)b)a", r"(?!(a))(\w)",
+    r"(?:(?=(a))a|b)+", r"((?=(a))a|b)*b", r"(?:(?=(a))ab|a)b?", r"(?=(a))(?!(b))\w",
+    r"(?>(?=(a))a|b)\w", r"(?=(?=(a)).)\1", r"(?:(?=(a))x|(a))\2",
     // conditionals and calls
     r"(a)?(?(1)b|c)", r"(\w)\g<1>", r"(?<r>a\g<r>?b)", r"(a)(?(1)\1)",
     // absent
@@ -44,17 +59,17 @@ const ALPHABETS: &[&str] = &[
     "xyz", "a=b=c=", "\u{e9}a1=", "AB12ab",
 ];
 
-fn ours(re: &Regex, hay: &str) -> Option<(usize, usize)> {
+/// The whole match, then every group.
+type Groups = Vec<Option<(usize, usize)>>;
+
+fn ours(re: &Regex, hay: &str) -> Option<Groups> {
     match re.search_param(hay.as_bytes(), &MatchParam::default()) {
-        Ok(Some(m)) => {
-            let r = m.range();
-            Some((r.start, r.end))
-        }
+        Ok(Some(m)) => Some(m.captures.iter().map(|c| c.as_ref().map(|r| (r.start, r.end))).collect()),
         _ => None,
     }
 }
 
-fn theirs(re: &onig::Regex, hay: &str) -> Option<(usize, usize)> {
+fn theirs(re: &onig::Regex, hay: &str) -> Option<Groups> {
     let mut region = onig::Region::new();
     re.search_with_options(
         hay,
@@ -63,7 +78,7 @@ fn theirs(re: &onig::Regex, hay: &str) -> Option<(usize, usize)> {
         onig::SearchOptions::SEARCH_OPTION_NONE,
         Some(&mut region),
     )
-    .and_then(|_| region.pos(0))
+    .map(|_| (0..region.len()).map(|i| region.pos(i)).collect())
 }
 
 fn main() {
