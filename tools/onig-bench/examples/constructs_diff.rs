@@ -28,6 +28,16 @@ const PATS: &[&str] = &[
     // look-ahead / behind with quantifiers inside
     r"\w+(?=\d+)", r"(?<=\d+)[a-z]", r"a(?!\d+)", r"(?<!a+)b",
     r"(?=\w+=)\w+", r"\d+(?= )", r"(?<=[a-z]+)\d",
+    // look-behind bodies with more than one way to match, where the first way
+    // may not end at the current position (issue #9)
+    r"(?<=a.?)b", r"(?<=a.*)b", r"(?<=a.+)b", r"(?<=a.{1,2})b", r"(?<=a.??)b",
+    r"(?<=a.+?)b", r"(?<=ab?)b", r"(?<=a\w?)b", r"(?<=a\w*)=", r"(?<=abb|ab)b",
+    r"(?<=ab|abb)b", r"(?<=a(?:bb|b)?)b", r"(?<=(?:ab|a)+)b", r"(?<=a.?)", r"(?<=a.*)",
+    r"(?<!a.?)b", r"(?<!a.*)b", r"(?<!a.??)b", r"(?<!abb|ab)b", r"(?<!a\w*)=",
+    r"(?<=a(?>.?))b", r"(?<=a.?+)b", r"(?<=a(?>bb|b))b", r"(?<=a.?)\w+", r"(?<=(a.?))b",
+    r"(?<=^a.?)b", r"(?<=\ba.?)b", r"(?<=a.?\b)=", r"(?<=a\b.?)b", r"(?<=a$)", r"(?<=a\b)b",
+    r"(?<=a\B.?)b", r"(?<=a.?)(?<=b.?)b", r"(?<=(?<=a.?)b.?)b", r"(?<=(?<!a.?)b.?)b",
+    r"(?i)(?<=a.?)b", r"(?<=\w.*)=", r"(?<=[a-c]+b)b", r"(?<=a[^=]*)b", r"(?<=a.?)$",
     // conditionals and calls
     r"(a)?(?(1)b|c)", r"(\w)\g<1>", r"(?<r>a\g<r>?b)", r"(a)(?(1)\1)",
     // absent

@@ -183,6 +183,15 @@ pub struct Engine<'a> {
     /// out thousands of retries before a count limit set for pathological
     /// backtracking would fire.
     rdepth: u32,
+    /// Closing pc of the look-behind body being run, `usize::MAX` outside one.
+    /// Reaching it anywhere but `behind_end` is a failure the body must
+    /// backtrack from, not a match to judge afterwards.
+    behind_pc: usize,
+    /// Where that body must end: the position the look-behind is tested at.
+    behind_end: usize,
+    /// The text's real end while `hay_end` is held at `behind_end`: anchors
+    /// and look-ahead inside the body still see what follows.
+    behind_text_end: usize,
     /// pc of the opening class repeat's body when the search may skip past a
     /// failed attempt's class run (see `run_head_of`); `usize::MAX` otherwise.
     run_head: usize,
@@ -527,6 +536,9 @@ impl<'a> Engine<'a> {
             attempt_start: 0,
             rdepth: 0,
             run_head: usize::MAX,
+            behind_pc: usize::MAX,
+            behind_end: 0,
+            behind_text_end: 0,
         }
     }
 
@@ -1684,6 +1696,9 @@ impl<'a> Engine<'a> {
         loop {
             super::count::tick_vm();
             if stop == Some(pc) {
+                if pc == self.behind_pc && pos != self.behind_end {
+                    return Ok(None);
+                }
                 return Ok(Some(pos));
             }
             let inst = match prog.insts.get(pc) {
@@ -2520,6 +2535,16 @@ impl<'a> Engine<'a> {
     ///
     /// `None` means "cannot tell", and the caller must then scan. `Some((min,
     /// None))` means unbounded above.
+    /// Where the text ends for anything that looks without consuming.
+    #[inline]
+    fn text_end(&self) -> usize {
+        if self.behind_pc == usize::MAX {
+            self.hay_end
+        } else {
+            self.behind_text_end
+        }
+    }
+
     fn look(
         &mut self,
         body: usize,
@@ -2559,17 +2584,21 @@ impl<'a> Engine<'a> {
                     width_range(self.prog, body, after, &mut fuel).unwrap_or((0, None))
                 }
             };
+            // The body has to end exactly at `pos`, and may not consume past
+            // it: in `(?<=a.?)x` on "ax", `.?` would otherwise take the `x`
+            // and the shorter way would never be tried.
+            let outer = (self.behind_pc, self.behind_end, self.behind_text_end, self.hay_end);
+            self.behind_text_end = self.text_end();
+            self.behind_pc = after;
+            self.behind_end = pos;
+            self.hay_end = pos;
             let mut p = pos;
             let mut back = 0u32;
             let mut found = false;
             loop {
-                if back >= min_w {
-                    if let Some(n) = self.run_until(body, after, p)? {
-                        if n == pos {
-                            found = true;
-                            break;
-                        }
-                    }
+                if back >= min_w && self.run_until(body, after, p)?.is_some() {
+                    found = true;
+                    break;
                 }
                 if p == self.hay_start || max_w.map(|m| back >= m).unwrap_or(false) {
                     break;
@@ -2582,9 +2611,16 @@ impl<'a> Engine<'a> {
                     None => break,
                 }
             }
+            (self.behind_pc, self.behind_end, self.behind_text_end, self.hay_end) = outer;
             found
         } else {
-            self.run_until(body, after, pos)?.is_some()
+            // A look-ahead reads the real text, even inside a look-behind.
+            let outer = (self.behind_pc, self.hay_end);
+            self.hay_end = self.text_end();
+            self.behind_pc = usize::MAX;
+            let r = self.run_until(body, after, pos)?.is_some();
+            (self.behind_pc, self.hay_end) = outer;
+            r
         };
         if let Some((cap, hlen)) = cap {
             self.captures = cap;
@@ -3055,6 +3091,18 @@ impl<'a> Engine<'a> {
     }
 
     fn anchor(&mut self, a: Anchor, pos: usize) -> Result<bool, Error> {
+        if self.behind_pc == usize::MAX {
+            return self.anchor_at(a, pos);
+        }
+        // Inside a look-behind `hay_end` only limits consumption.
+        let held = self.hay_end;
+        self.hay_end = self.behind_text_end;
+        let r = self.anchor_at(a, pos);
+        self.hay_end = held;
+        r
+    }
+
+    fn anchor_at(&self, a: Anchor, pos: usize) -> Result<bool, Error> {
         let opt = self.opt();
         Ok(match a {
             Anchor::Bol => {
