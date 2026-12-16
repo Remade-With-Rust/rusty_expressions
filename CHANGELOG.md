@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.2.7](https://github.com/Remade-With-Rust/rusty_expressions/compare/v0.2.6...v0.2.7) - 2026-12-16
+
+### Fixed
+
+- groups set inside a look-around keep their captures
+- look-behind tries every way its body can match ([#9](https://github.com/Remade-With-Rust/rusty_expressions/pull/9))
+
+### Other
+
+- README instruction counts for 0.2.7
+- record the engine-entry round and its refutations
+- find the first candidate before building an engine
+- a greedy run that ends the pattern is the match
+- inline the retry and depth counters
+- read repeat facts by reference, once per repeat
+- answer ASCII word tests without the encoding tables
+
 ## [0.2.6](https://github.com/Remade-With-Rust/rusty_expressions/compare/v0.2.5...v0.2.6) - 2026-12-10
 
 ### Fixed
