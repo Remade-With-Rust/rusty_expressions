@@ -2240,6 +2240,12 @@ impl<'a> Engine<'a> {
                 }
                 self.bump_retry_n(u64::from(c))?;
                 self.check_repeat_depth(c as usize)?;
+                // Nothing follows: the longest run is the match. Recursing
+                // only to read `Match` cost a VM frame per match.
+                let ends_here = matches!(prog.insts.get(after), Some(Inst::Match));
+                if ends_here && greedy && stop.is_none() && !self.longest {
+                    return Ok(Some(pos + c as usize));
+                }
                 if only_max {
                     // Every shorter length would put a class member where the
                     // following character must go.
