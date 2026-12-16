@@ -1604,6 +1604,14 @@ fn fold_eq(a: u32, b: u32, ascii_only: bool) -> bool {
 // The VM
 // ---------------------------------------------------------------------------
 
+/// Builds a limit error out of line, so the counters that check for one can
+/// be inlined into every repeat.
+#[cold]
+#[inline(never)]
+fn limit_hit(kind: ErrorKind, msg: &str) -> Error {
+    Error::kind_msg(kind, msg)
+}
+
 impl<'a> Engine<'a> {
     fn opt(&self) -> Options {
         self.options
@@ -1613,6 +1621,7 @@ impl<'a> Engine<'a> {
         self.bump_retry_n(1)
     }
 
+    #[inline]
     fn bump_retry_n(&mut self, n: u64) -> Result<(), Error> {
         if n == 0 {
             return Ok(());
@@ -1622,18 +1631,12 @@ impl<'a> Engine<'a> {
         self.retry_search = self.retry_search.saturating_add(n);
         if self.param.retry_limit_in_match != 0 && self.retry_match > self.param.retry_limit_in_match
         {
-            return Err(Error::kind_msg(
-                ErrorKind::RetryLimitMatch,
-                "retry limit in match",
-            ));
+            return Err(limit_hit(ErrorKind::RetryLimitMatch, "retry limit in match"));
         }
         if self.param.retry_limit_in_search != 0
             && self.retry_search > self.param.retry_limit_in_search
         {
-            return Err(Error::kind_msg(
-                ErrorKind::RetryLimitSearch,
-                "retry limit in search",
-            ));
+            return Err(limit_hit(ErrorKind::RetryLimitSearch, "retry limit in search"));
         }
         Ok(())
     }
@@ -1641,12 +1644,10 @@ impl<'a> Engine<'a> {
     /// Bound an outstanding repetition trail with the documented match-stack
     /// limit. A push/pop counter around one body iteration cannot do this job:
     /// it never reflects how many iterations are still outstanding.
+    #[inline]
     fn check_repeat_depth(&self, depth: usize) -> Result<(), Error> {
         if self.param.stack_limit != 0 && depth as u64 > u64::from(self.param.stack_limit) {
-            return Err(Error::kind_msg(
-                ErrorKind::MatchStackLimit,
-                "match stack limit",
-            ));
+            return Err(limit_hit(ErrorKind::MatchStackLimit, "match stack limit"));
         }
         Ok(())
     }
