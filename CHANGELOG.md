@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.8](https://github.com/Remade-With-Rust/rusty_expressions/compare/v0.2.7...v0.2.8) - 2026-12-29
+
+### Other
+
+- 2,710 active installs
+- 2,683 active installs
+
 ## [0.2.7](https://github.com/Remade-With-Rust/rusty_expressions/compare/v0.2.6...v0.2.7) - 2026-12-16
 
 ### Fixed
